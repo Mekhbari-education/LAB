@@ -1,10 +1,10 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import { auth, db } from '../firebase';
 import { doc, getDoc } from 'firebase/firestore';
 import { useSchool } from '../context/SchoolContext';
 import { useUserRole } from '../context/UserRoleContext';
-import { useSqlCollection } from '../hooks/useSqlCollection';
+import { useFirestoreCollection } from '../hooks/useFirestoreCollection';
 import * as XLSX from 'xlsx';
 import { useSearchParams } from 'react-router-dom';
 import {
@@ -18,24 +18,22 @@ import {
 } from '../services/geminiService';
 import type { BulkSmartUpdateOptions } from '../components/ChemicalBulkConfirmModal';
 import { findDuplicateChemicalIds } from '../utils/chemistryCalc';
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
+import { notifyGlobal } from '../context/FeedbackContext';
 import { logActivity, LogAction, LogModule } from '../services/loggingService';
 import { PDFService } from '../services/pdfService';
-import { PrintService } from '../services/printService';
-import { Chemical, GHS_ICONS, GHS_LABELS, getGhsIcon, getGhsLabel } from '../types/chemicals';
-import { formatSchoolWithCommune } from '../lib/utils';
+import { Chemical, getGhsIcon, getGhsLabel } from '../types/chemicals';
+import { formatSchoolWithCommune, getCurrentAcademicYear, resolveActiveFiscalYear, resolveActiveLabRank } from '../lib/utils';
 import { usePrintSettings } from '../context/PrintSettingsContext';
-import { ChevronUp, ChevronDown, ArrowUp, ArrowDown } from 'lucide-react';
+import { ChevronUp, ChevronDown } from 'lucide-react';
 
 export type ChemicalStatusFilter = 'all' | 'danger' | 'expiring' | 'low' | 'incomplete' | 'duplicates';
 export type ChemicalStateFilter = 'all' | 'solid' | 'liquid' | 'gas';
 
-export function useChemicalsLogic(isNested = false) {
-  const { schoolId, schoolName, directorate: stateName, commune, academicYear: contextAcademicYear, jobTitle, educationLevel } = useSchool();
+export function useChemicalsLogic(_isNested = false) {
+  const { schoolId, schoolName, directorate: stateName, commune, academicYear: contextAcademicYear, fiscalYear: contextFiscalYear, jobTitle, educationLevel, schoolLogo } = useSchool();
   const { userProfile } = useUserRole();
   const { openPrintPreview } = usePrintSettings();
-  const academicYear = contextAcademicYear || (typeof window !== 'undefined' ? localStorage.getItem('algeria_lab_academic_year') : null) || '2025/2026';
+  const academicYear = contextAcademicYear || (typeof window !== 'undefined' ? localStorage.getItem('algeria_lab_academic_year') : null) || getCurrentAcademicYear();
   const [searchParams] = useSearchParams();
   const [chemicals, setChemicals] = useState<Chemical[]>([]);
   const [loading, setLoading] = useState(true);
@@ -84,7 +82,7 @@ export function useChemicalsLogic(isNested = false) {
     }, 4000);
   };
 
-  const formatDisplayDate = (dateStr: string) => {
+  const formatDisplayDate = (dateStr?: string) => {
     if (!dateStr) return 'غير محدد';
     if (!dateStr.includes('-')) return dateStr;
     const [year, month, day] = dateStr.split('-');
@@ -108,7 +106,7 @@ export function useChemicalsLogic(isNested = false) {
     notes: ''
   });
 
-  const { data: chemicalsList, loading: chemicalsLoading, error, invalidate } = useSqlCollection<Chemical>('chemicals', '/api/db/chemicals');
+  const { data: chemicalsList, loading: chemicalsLoading, error, invalidate } = useFirestoreCollection<Chemical>('chemicals');
   
   useEffect(() => {
     if (!chemicalsLoading) {
@@ -177,7 +175,10 @@ export function useChemicalsLogic(isNested = false) {
         notes: ''
       });
     } catch (error) {
-      handleFirestoreError(error, editingChemical ? OperationType.UPDATE : OperationType.CREATE, 'chemicals');
+      console.error('Failed saving chemical:', error);
+      const msg = editingChemical ? 'تعذر تحديث بيانات المادة الكيميائية.' : 'تعذر إضافة المادة الكيميائية.';
+      showToast('error', msg);
+      notifyGlobal(msg, 'error');
     }
   };
 
@@ -277,7 +278,9 @@ export function useChemicalsLogic(isNested = false) {
       setSuggestedUpdate(null);
       showToast('success', 'تم تحديث معلومات المادة بنجاح!');
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `chemicals/${selectedChemical.id}`);
+      console.error('Failed approving chemical smart update:', error);
+      showToast('error', 'حدث خطأ أثناء اعتماد تحديث المادة الكيميائية.');
+      notifyGlobal('حدث خطأ أثناء اعتماد تحديث المادة الكيميائية.', 'error');
     }
   };
 
@@ -310,7 +313,7 @@ export function useChemicalsLogic(isNested = false) {
       return;
     }
 
-    let targets: Chemical[] = [];
+    let targets: Chemical[];
     if (options.scope === 'selected' && selectedIds.length > 0) {
       const selectedSet = new Set(selectedIds);
       targets = chemicals.filter(c => selectedSet.has(c.id));
@@ -406,7 +409,7 @@ export function useChemicalsLogic(isNested = false) {
         name: (c.nameEn && c.nameAr && c.nameEn !== c.nameAr ? `${c.nameEn} (${c.nameAr})` : c.nameEn || c.nameAr).trim(),
       }));
 
-      let infoMap = new Map<string, ChemicalBatchIntelligenceItem>();
+      const infoMap = new Map<string, ChemicalBatchIntelligenceItem>();
 
       try {
         const batchResults = await getChemicalsBatchIntelligence(batchPayload);
@@ -415,8 +418,8 @@ export function useChemicalsLogic(isNested = false) {
             if (item?.id) infoMap.set(item.id, item);
           });
         }
-      } catch (error: any) {
-        const errorMessage = error?.message || String(error);
+      } catch (error: unknown) {
+        const errorMessage = error instanceof Error ? error.message : String(error);
         if (errorMessage.includes('RESOURCE_EXHAUSTED') || errorMessage.includes('quota') || errorMessage.includes('429')) {
           stoppedByQuota = true;
           failCount += targets.length - processedCount;
@@ -540,8 +543,7 @@ export function useChemicalsLogic(isNested = false) {
 
   const handlePrintList = () => {
     const hazardousCount = sortedChemicals.filter(c => (c.ghs && c.ghs.length > 0) || c.hazardClass === 'danger').length;
-    const today = new Date();
-    const formattedDate = today.toLocaleDateString('ar-DZ', { day: '2-digit', month: '2-digit', year: 'numeric' });
+    const officerRankTitle = resolveActiveLabRank(jobTitle, userProfile?.grade);
 
     const tableRows = sortedChemicals.map((c, index) => {
       const isHazardous = (c.ghs && c.ghs.length > 0) || c.hazardClass === 'danger';
@@ -702,7 +704,7 @@ export function useChemicalsLogic(isNested = false) {
               margin-top: auto;
               padding-top: 30px;
               display: grid;
-              grid-template-columns: repeat(4, 1fr);
+              grid-template-columns: repeat(3, 1fr);
               gap: 20px;
             }
             .sign-box {
@@ -762,7 +764,6 @@ export function useChemicalsLogic(isNested = false) {
               </div>
               <div class="oh-left">
                 <div>السنة الدراسية: ${academicYear}</div>
-                <div>تاريخ الطباعة: ${formattedDate}</div>
                 <div class="inst-stamp">ختم المؤسسة</div>
               </div>
             </header>
@@ -793,10 +794,9 @@ export function useChemicalsLogic(isNested = false) {
             </table>
 
             <footer class="registry-footer">
-              <div class="sign-box"><h4>المخبري الرئيسي</h4></div>
+              <div class="sign-box"><h4>${officerRankTitle}</h4></div>
               <div class="sign-box"><h4>المقتصد</h4></div>
               <div class="sign-box"><h4>مدير المؤسسة</h4></div>
-              <div class="sign-box"><h4>مفتش التربية الوطنية</h4></div>
             </footer>
           </div>
         </body>
@@ -878,7 +878,7 @@ export function useChemicalsLogic(isNested = false) {
       'تقرير جرد المواد الكيميائية المخبرية',
       headers,
       tableData,
-      `chemicals_inventory_${new Date().toISOString().split('T')[0]}.doc`,
+      `chemicals_inventory_${new Date().toISOString().split('T')[0]}.docx`,
       {
         subtitle: `سجل المواد والمحاليل المتوفرة في المخبر - إجمالي المواد: ${filteredChemicals.length}`,
         schoolInfo: {
@@ -928,21 +928,21 @@ export function useChemicalsLogic(isNested = false) {
         const wb = XLSX.read(bstr, { type: 'binary', cellDates: true });
         const wsname = wb.SheetNames[0];
         const ws = wb.Sheets[wsname];
-        const data = XLSX.utils.sheet_to_json(ws) as any[];
+        const data = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws);
 
-        const formatDate = (val: any) => {
+        const formatDate = (val: unknown) => {
           if (!val) return '';
           if (val instanceof Date) {
             return val.toISOString().split('T')[0];
           }
-          const d = new Date(val);
+          const d = typeof val === 'number' || typeof val === 'string' ? new Date(val) : new Date(NaN);
           if (!isNaN(d.getTime())) {
             return d.toISOString().split('T')[0];
           }
           return String(val).trim();
         };
 
-        const getVal = (item: any, keys: string[]) => {
+        const getVal = (item: Record<string, unknown>, keys: string[]): unknown => {
           const itemKeys = Object.keys(item);
           for (const key of keys) {
             const foundKey = itemKeys.find(k => k.toLowerCase().trim() === key.toLowerCase().trim());
@@ -988,6 +988,7 @@ export function useChemicalsLogic(isNested = false) {
     let settingsJobTitle: string | undefined;
     let settingsCycle: string | undefined;
     let settingsSchoolName: string | undefined;
+    let settingsSchoolLogo: string | undefined;
     let userDocGrade: string | undefined;
     let userDocLevel: string | undefined;
 
@@ -1001,6 +1002,7 @@ export function useChemicalsLogic(isNested = false) {
         settingsJobTitle = sData?.jobTitle;
         settingsCycle = sData?.cycle || sData?.educationLevel;
         settingsSchoolName = sData?.schoolName || sData?.school;
+        settingsSchoolLogo = sData?.schoolLogo || sData?.logoUrl || sData?.printSettings?.institution?.customLogoUrl;
       }
       if (userRes.status === 'fulfilled' && userRes.value.exists()) {
         const uData = userRes.value.data();
@@ -1036,21 +1038,43 @@ export function useChemicalsLogic(isNested = false) {
       lsCycle ||
       educationLevel;
 
-    const html = buildChemicalStockCardsHtml(items, {
+    const cardSchoolInfo = {
       schoolName: settingsSchoolName || schoolName,
       directorate: stateName,
       commune,
       academicYear,
+      fiscalYear: contextFiscalYear || resolveActiveFiscalYear(),
       officerRank: resolvedRank,
       officerRankCandidates: rankCandidates,
       educationLevel: resolvedEducationLevel,
-    });
+      schoolLogo: schoolLogo || settingsSchoolLogo,
+    };
+
+    const html = buildChemicalStockCardsHtml(items, cardSchoolInfo);
     openPrintPreview({
       title: `بطاقات مخزون المواد الكيميائية (${items.length} مادة)`,
-      type: 'custom',
+      subtitle: `نموذج بطاقة المخزون الرسمية (Fiche de Stock) — ${cardSchoolInfo.schoolName || 'المؤسسة'}`,
+      type: 'cards',
+      stockCardKind: 'chemical',
       customHtml: html,
+      renderCustomHtml: (effectiveSettings, cardOptions) =>
+        buildChemicalStockCardsHtml(items, cardSchoolInfo, {
+          settings: effectiveSettings,
+          cardOptions,
+        }),
+      headers: ['#', 'التسمية بالعربية', 'الاسم العلمي', 'الصيغة', 'رقم CAS', 'الكمية', 'الرف', 'الصلاحية'],
+      rows: items.map((c, idx) => [
+        idx + 1,
+        c.nameAr || '—',
+        c.nameEn || '—',
+        c.formula || '—',
+        c.casNumber || '—',
+        `${c.quantity} ${c.unit || 'g'}`,
+        c.shelf || '—',
+        c.expiryDate || 'غير محدد',
+      ]),
       suggestedPaperSize: 'a5',
-      suggestedOrientation: 'portrait'
+      suggestedOrientation: 'portrait',
     });
   };
 

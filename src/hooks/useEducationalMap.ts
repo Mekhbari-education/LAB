@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { doc, onSnapshot } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import { auth, authPersistenceReady, db } from '../firebase';
+import { attachAuthStateObserver } from '../utils/authPersistence';
 
 export interface EducationalMapItem {
   level: string;
@@ -48,22 +49,35 @@ const HIGH_SCHOOL_GROUPS = [
 ];
 
 export function useEducationalMap() {
+  const [authUid, setAuthUid] = useState<string | null>(() => auth.currentUser?.uid || null);
   const [levels, setLevels] = useState<Level[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
-    if (!auth.currentUser) {
+    return attachAuthStateObserver(
+      auth,
+      (u) => {
+        setAuthUid(u?.uid || null);
+      },
+      { persistenceReady: authPersistenceReady }
+    );
+  }, []);
+
+  useEffect(() => {
+    if (!authUid) {
+      setLevels([]);
       setIsLoading(false);
       return;
     }
 
-    const docRef = doc(db, 'settings', auth.currentUser.uid);
+    setIsLoading(true);
+    const docRef = doc(db, 'settings', authUid);
     const unsubscribe = onSnapshot(docRef, (docSnap) => {
       if (docSnap.exists()) {
         const data = docSnap.data();
         const cycle = data.cycle || 'ثانوي';
         
-        let mapData: EducationalMapItem[] = [];
+        let mapData: EducationalMapItem[];
         if (data.educationalMap && Array.isArray(data.educationalMap) && data.educationalMap.length > 0) {
           mapData = data.educationalMap;
         } else {
@@ -80,7 +94,7 @@ export function useEducationalMap() {
             }
             
             item.groups.forEach(groupNum => {
-              let groupLabel = '';
+              let groupLabel: string;
               const formattedGroupNum = groupNum.toString().padStart(2, '0');
 
               if (cycle === 'متوسط') {
@@ -113,7 +127,6 @@ export function useEducationalMap() {
         setLevels(formattedLevels);
       } else {
         // Handle case where settings doc doesn't exist yet
-        const cycle = 'ثانوي';
         const mapData = HIGH_SCHOOL_GROUPS;
         const levelsMap: Record<string, string[]> = {};
         mapData.forEach(item => {
@@ -137,12 +150,12 @@ export function useEducationalMap() {
       }
       setIsLoading(false);
     }, (error) => {
-      handleFirestoreError(error, OperationType.GET, `settings/${auth.currentUser?.uid}`);
+      console.warn('useEducationalMap listener notice:', error?.code || error?.message);
       setIsLoading(false);
     });
 
     return () => unsubscribe();
-  }, []);
+  }, [authUid]);
 
   return { levels, isLoading };
 }

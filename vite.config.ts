@@ -1,11 +1,10 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
-import {defineConfig, loadEnv} from 'vite';
+import {defineConfig} from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
 export default defineConfig(({mode}) => {
-  const env = loadEnv(mode, '.', '');
   return {
     base: mode === 'production' ? './' : '/',
     plugins: [
@@ -15,7 +14,22 @@ export default defineConfig(({mode}) => {
         registerType: 'autoUpdate', 
         workbox: { 
           globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
-          maximumFileSizeToCacheInBytes: 6 * 1024 * 1024
+          globIgnores: ['**/pdfjs/**'],
+          navigateFallbackDenylist: [/^\/api\//, /^\/__\//],
+          maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
+          runtimeCaching: [
+            {
+              urlPattern: /\/pdfjs\/.*/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'pdfjs-assets',
+                expiration: {
+                  maxEntries: 120,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                },
+              },
+            },
+          ],
         },
         manifest: {
           name: 'نظام تسيير المخابر',
@@ -52,8 +66,26 @@ export default defineConfig(({mode}) => {
             if (id.includes('node_modules/recharts')) {
               return 'vendor-charts';
             }
-            if (id.includes('node_modules/jspdf') || id.includes('node_modules/xlsx')) {
-              return 'vendor-pdf-xlsx';
+            if (id.includes('node_modules/jspdf')) {
+              return 'vendor-jspdf';
+            }
+            if (id.includes('node_modules/xlsx')) {
+              return 'vendor-xlsx';
+            }
+            if (id.includes('node_modules/pdfjs-dist')) {
+              return 'vendor-pdfjs';
+            }
+            if (id.includes('node_modules/html-to-docx')) {
+              return 'vendor-docx';
+            }
+            if (id.includes('node_modules/motion')) {
+              return 'vendor-motion';
+            }
+            if (id.includes('node_modules/@tanstack')) {
+              return 'vendor-tanstack';
+            }
+            if (id.includes('node_modules/i18next') || id.includes('node_modules/react-i18next')) {
+              return 'vendor-i18n';
             }
             if (id.includes('node_modules/lucide-react')) {
               return 'vendor-icons';
@@ -66,6 +98,16 @@ export default defineConfig(({mode}) => {
       }
     },
     define: {
+    },
+    optimizeDeps: {
+      include: [
+        'firebase/app',
+        'firebase/auth',
+        'firebase/app-check',
+        'firebase/firestore',
+        'firebase/storage',
+        'firebase/functions',
+      ],
     },
     resolve: {
       alias: {

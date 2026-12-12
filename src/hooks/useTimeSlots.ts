@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
-import { doc, getDoc, setDoc, onSnapshot } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import { doc, setDoc, onSnapshot } from 'firebase/firestore';
+import { auth, authPersistenceReady, db, handleFirestoreError, OperationType } from '../firebase';
+import { attachAuthStateObserver } from '../utils/authPersistence';
 
 export const DEFAULT_TIME_SLOTS = [
   '08:00 - 09:00',
@@ -18,13 +19,29 @@ export const DEFAULT_TIME_SLOTS = [
 ];
 
 export function useTimeSlots() {
+  const [authUid, setAuthUid] = useState<string | null>(() => auth.currentUser?.uid || null);
   const [timeSlots, setTimeSlots] = useState<string[]>(DEFAULT_TIME_SLOTS);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    if (!auth.currentUser) return;
+    return attachAuthStateObserver(
+      auth,
+      (u) => {
+        setAuthUid(u?.uid || null);
+      },
+      { persistenceReady: authPersistenceReady }
+    );
+  }, []);
 
-    const docRef = doc(db, 'settings', auth.currentUser.uid);
+  useEffect(() => {
+    if (!authUid) {
+      setTimeSlots(DEFAULT_TIME_SLOTS);
+      setLoading(false);
+      return;
+    }
+
+    setLoading(true);
+    const docRef = doc(db, 'settings', authUid);
     
     const unsubscribe = onSnapshot(docRef, (docSnap) => {
       if (docSnap.exists()) {
@@ -35,12 +52,12 @@ export function useTimeSlots() {
       }
       setLoading(false);
     }, (error) => {
-      handleFirestoreError(error, OperationType.GET, `settings/${auth.currentUser?.uid}`);
+      console.warn('useTimeSlots listener notice:', error?.code || error?.message);
       setLoading(false);
     });
 
     return () => unsubscribe();
-  }, []);
+  }, [authUid]);
 
   const saveTimeSlots = async (newSlots: string[]) => {
     if (!auth.currentUser) return;

@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
-import { onAuthStateChanged } from 'firebase/auth';
-import { getDocs, writeBatch, doc, serverTimestamp } from 'firebase/firestore';
+import { getDocs, writeBatch } from 'firebase/firestore';
 import {
   AlertTriangle,
   CalendarClock,
@@ -25,24 +24,28 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { db, auth, getUserCollection } from '../firebase';
-import { fetchWithAuth } from '../lib/api/client';
+import { db, auth, authPersistenceReady, getUserCollection } from '../firebase';
+import { attachAuthStateObserver } from '../utils/authPersistence';
 import { queryClient } from '../lib/queryClient';
 import { useSchool } from '../context/SchoolContext';
 import { useUserRole } from '../context/UserRoleContext';
-import { cn } from '../lib/utils';
+import { useRegisterPageActions } from '../context/PageActionsContext';
+import { cn, resolveActiveLabRank } from '../lib/utils';
 import {
+  ALL_PROJECT_SECTIONS,
   BACKUP_COLLECTIONS,
   BackupCategory,
   BackupCollectionMeta,
   buildExcelWorkbook,
   exportSingleCollectionExcel,
-  normalizeFirestoreValue,
   parseBackupFile,
   ParsedBackupPayload,
   runDataHealthScan,
-  stripUndefined,
 } from '../utils/backupWorkbook';
+import {
+  collectComprehensiveProjectSnapshot,
+  restoreFromParsedPayload,
+} from '../services/comprehensiveDataTransferService';
 
 type RestoreStrategy = 'merge_by_id' | 'skip_existing' | 'append_new';
 type ReminderCadence = 'weekly' | 'monthly' | 'termly';
@@ -106,30 +109,6 @@ function getTargetScopes(schoolId: string, uid?: string | null): string[] {
   return Array.from(scopes);
 }
 
-function getOfflineCacheEntries(colId: string, schoolId: string, uid?: string | null): Record<string, any>[] {
-  if (typeof window === 'undefined') return [];
-  const candidateKeys = [
-    uid ? `offline_cache_${uid}_${colId}` : null,
-    schoolId ? `offline_cache_${schoolId}_${colId}` : null,
-    `offline_cache_${colId}`,
-  ].filter(Boolean) as string[];
-
-  for (const key of candidateKeys) {
-    try {
-      const raw = localStorage.getItem(key);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed.map((item) => normalizeFirestoreValue(item));
-        }
-      }
-    } catch {
-      // Ignore malformed cache entries
-    }
-  }
-  return [];
-}
-
 function clearCollectionOfflineCaches(colId: string, schoolId: string, uid?: string | null) {
   if (typeof window === 'undefined') return;
   const candidateKeys = [
@@ -141,88 +120,19 @@ function clearCollectionOfflineCaches(colId: string, schoolId: string, uid?: str
   for (const key of candidateKeys) {
     try {
       localStorage.removeItem(key);
-    } catch {}
+    } catch { /* ignore storage removal errors */ }
   }
-}
-
-/**
- * Fetches records for any collection using the exact hybrid resolution order of the app:
- * 1) Backend SQL REST API (/api/db/*) when configured
- * 2) Firestore across both active schoolId and user UID scopes (merged & deduplicated by id)
- * 3) Offline localStorage fallback if neither SQL nor Firestore responded
- */
-async function fetchCollectionHybrid(
-  colMeta: BackupCollectionMeta,
-  schoolId: string,
-  uid?: string | null
-): Promise<Record<string, any>[]> {
-  const mergedMap = new Map<string, Record<string, any>>();
-  let anyAuthoritativeResponded = false;
-
-  // 1. Check backend SQL API first when applicable
-  if (colMeta.apiEndpoint) {
-    try {
-      const apiRows = await fetchWithAuth(colMeta.apiEndpoint);
-      if (Array.isArray(apiRows)) {
-        anyAuthoritativeResponded = true;
-        for (const row of apiRows) {
-          if (row && typeof row === 'object') {
-            const docId = String(row.id || `sql_${mergedMap.size}`);
-            mergedMap.set(docId, normalizeFirestoreValue({ ...row, id: docId }));
-          }
-        }
-      }
-    } catch {
-      // SQL API unavailable or unconfigured; proceed to Firestore scopes
-    }
-  }
-
-  // 2. Check Firestore across active schoolId and user UID scopes
-  const scopes = getTargetScopes(schoolId, uid);
-  for (const scopeId of scopes) {
-    try {
-      const snap = await getDocs(getUserCollection(scopeId, colMeta.id));
-      anyAuthoritativeResponded = true;
-      for (const d of snap.docs) {
-        if (!mergedMap.has(d.id)) {
-          mergedMap.set(d.id, {
-            id: d.id,
-            ...normalizeFirestoreValue(d.data()),
-          });
-        }
-      }
-    } catch {
-      // Scope unreadable or offline
-    }
-  }
-
-  if (mergedMap.size > 0) {
-    return Array.from(mergedMap.values());
-  }
-
-  // 3. Fallback to offline cache if neither API nor Firestore returned records
-  if (!anyAuthoritativeResponded) {
-    return getOfflineCacheEntries(colMeta.id, schoolId, uid);
-  }
-
-  // Even when API/Firestore returned 0, check if offline cache holds unsynced items written during API failure
-  const offlineFallback = getOfflineCacheEntries(colMeta.id, schoolId, uid);
-  if (offlineFallback.length > 0 && colMeta.apiEndpoint) {
-    return offlineFallback;
-  }
-
-  return [];
 }
 
 export default function BackupCenter() {
-  const { schoolId, schoolName, directorate, academicYear } = useSchool();
+  const { schoolId, schoolName, directorate, academicYear, jobTitle } = useSchool();
   const { userProfile } = useUserRole();
 
   const [authUid, setAuthUid] = useState<string | null>(() => auth.currentUser?.uid || null);
   const [cloudData, setCloudData] = useState<Record<string, Record<string, any>[]>>({});
   const [collectionSizes, setCollectionSizes] = useState<Record<string, number>>({});
   const [selectedIds, setSelectedIds] = useState<string[]>(() =>
-    BACKUP_COLLECTIONS.map((c) => c.id)
+    ALL_PROJECT_SECTIONS.map((c) => c.id)
   );
   const [scanning, setScanning] = useState<boolean>(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -253,10 +163,13 @@ export default function BackupCenter() {
   const [cadence, setCadence] = useState<ReminderCadence>('weekly');
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (user) => {
-      setAuthUid(user?.uid || null);
-    });
-    return () => unsub();
+    return attachAuthStateObserver(
+      auth,
+      (user) => {
+        setAuthUid(user?.uid || null);
+      },
+      { persistenceReady: authPersistenceReady }
+    );
   }, []);
 
   useEffect(() => {
@@ -283,7 +196,7 @@ export default function BackupCenter() {
         const updated = [nextEntry, ...prev].slice(0, 8);
         try {
           localStorage.setItem(historyStorageKey, JSON.stringify(updated));
-        } catch {}
+        } catch { /* ignore storage write errors */ }
         return updated;
       });
     },
@@ -294,10 +207,10 @@ export default function BackupCenter() {
     setCadence(next);
     try {
       localStorage.setItem(cadenceStorageKey, next);
-    } catch {}
+    } catch { /* ignore storage write errors */ }
   };
 
-  // Scan all hybrid + Firestore collections for live counts, sizes & health scan
+  // Scan all hybrid + Firestore collections + extra project sections for live counts, sizes & health scan
   const scanCloudCollections = useCallback(async () => {
     if (typeof auth.authStateReady === 'function') {
       await auth.authStateReady();
@@ -310,21 +223,29 @@ export default function BackupCenter() {
 
     setScanning(true);
     try {
-      const results = await Promise.all(
-        BACKUP_COLLECTIONS.map(async (colMeta) => {
-          const docs = await fetchCollectionHybrid(colMeta, schoolId, activeUid);
-          const approxBytes = docs.length > 0 ? new Blob([JSON.stringify(docs)]).size : 0;
-          return { id: colMeta.id, docs, approxBytes };
-        })
+      const snapshot = await collectComprehensiveProjectSnapshot(
+        {
+          schoolId,
+          schoolName,
+          directorate,
+          academicYear,
+          exportedBy: userProfile?.name || userProfile?.email || auth.currentUser?.email || resolveActiveLabRank(jobTitle, userProfile?.grade),
+        },
+        { includeBinaryChunks: false }
       );
 
-      const nextData: Record<string, Record<string, any>[]> = {};
+      const combined: Record<string, Record<string, any>[]> = {
+        ...snapshot.collections,
+        ...snapshot.extraSections,
+      };
       const nextSizes: Record<string, number> = {};
-      for (const res of results) {
-        nextData[res.id] = res.docs;
-        nextSizes[res.id] = res.approxBytes;
+      for (const sec of ALL_PROJECT_SECTIONS) {
+        const docs = combined[sec.id] || [];
+        combined[sec.id] = docs;
+        nextSizes[sec.id] = docs.length > 0 ? new Blob([JSON.stringify(docs)]).size : 0;
       }
-      setCloudData(nextData);
+
+      setCloudData(combined);
       setCollectionSizes(nextSizes);
     } catch (err) {
       console.error('Error scanning collections:', err);
@@ -332,7 +253,7 @@ export default function BackupCenter() {
     } finally {
       setScanning(false);
     }
-  }, [schoolId, authUid]);
+  }, [schoolId, schoolName, directorate, academicYear, jobTitle, userProfile, authUid]);
 
   useEffect(() => {
     scanCloudCollections();
@@ -350,7 +271,7 @@ export default function BackupCenter() {
   );
 
   const activeCollectionsCount = useMemo(
-    () => BACKUP_COLLECTIONS.filter((c) => (cloudData[c.id]?.length || 0) > 0).length,
+    () => ALL_PROJECT_SECTIONS.filter((c) => (cloudData[c.id]?.length || 0) > 0).length,
     [cloudData]
   );
 
@@ -361,7 +282,7 @@ export default function BackupCenter() {
 
   const filteredCollections = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return BACKUP_COLLECTIONS.filter((c) => {
+    return ALL_PROJECT_SECTIONS.filter((c) => {
       if (categoryFilter !== 'all' && c.category !== categoryFilter) return false;
       if (!q) return true;
       return (
@@ -400,12 +321,12 @@ export default function BackupCenter() {
     );
   };
 
-  const selectAll = () => setSelectedIds(BACKUP_COLLECTIONS.map((c) => c.id));
+  const selectAll = () => setSelectedIds(ALL_PROJECT_SECTIONS.map((c) => c.id));
   const selectNone = () => setSelectedIds([]);
   const selectCoreOnly = () =>
-    setSelectedIds(BACKUP_COLLECTIONS.filter((c) => c.coreModule).map((c) => c.id));
+    setSelectedIds(ALL_PROJECT_SECTIONS.filter((c) => c.coreModule).map((c) => c.id));
 
-  // Export JSON
+  // Export JSON (lossless, covering selected or all project sections + chunks & local files)
   const handleExportJson = async (targetIds: string[] = selectedIds, silent = false) => {
     if (targetIds.length === 0) {
       setStatus({ type: 'error', message: 'يرجى تحديد قسم واحد على الأقل للتصدير.' });
@@ -413,36 +334,43 @@ export default function BackupCenter() {
     }
     if (!silent) setBusyAction('export_json');
     try {
-      const activeUid = auth.currentUser?.uid || authUid;
-      const selectedMetas = BACKUP_COLLECTIONS.filter((c) => targetIds.includes(c.id));
+      const snapshot = await collectComprehensiveProjectSnapshot({
+        schoolId,
+        schoolName,
+        directorate,
+        academicYear,
+        exportedBy: userProfile?.email || auth.currentUser?.email || 'lab_manager',
+      }, { includeBinaryChunks: targetIds.includes('stored_blobs') || targetIds.length === ALL_PROJECT_SECTIONS.length });
+
+      const targetSet = new Set(targetIds);
       const collectionsPayload: Record<string, any[]> = {};
+      const extraSectionsPayload: Record<string, any[]> = {};
       let total = 0;
 
-      const fetched = await Promise.all(
-        selectedMetas.map(async (meta) => ({
-          id: meta.id,
-          rows: await fetchCollectionHybrid(meta, schoolId, activeUid),
-        }))
-      );
-
-      for (const { id, rows } of fetched) {
-        collectionsPayload[id] = rows;
-        total += rows.length;
+      for (const [colId, rows] of Object.entries(snapshot.collections)) {
+        if (targetSet.has(colId)) {
+          collectionsPayload[colId] = rows;
+          total += rows.length;
+        }
+      }
+      for (const [secId, rows] of Object.entries(snapshot.extraSections)) {
+        if (targetSet.has(secId)) {
+          extraSectionsPayload[secId] = rows;
+          total += rows.length;
+        }
       }
 
       const fullPayload = {
         _meta: {
-          version: '2.1',
-          schoolId,
-          schoolName,
-          directorate,
-          academicYear,
-          exportedAt: new Date().toISOString(),
-          exportedBy: userProfile?.email || auth.currentUser?.email || 'lab_manager',
-          collectionsCount: selectedMetas.length,
+          ...snapshot._meta,
+          collectionsCount: targetIds.length,
           totalRecords: total,
         },
         collections: collectionsPayload,
+        extraSections: extraSectionsPayload,
+        blobChunks: targetSet.has('stored_blobs') ? snapshot.blobChunks : {},
+        localPreferences: targetSet.has('local_preferences') ? snapshot.localPreferences : {},
+        _localFiles: targetIds.length === ALL_PROJECT_SECTIONS.length ? snapshot._localFiles : [],
       };
 
       const jsonText = JSON.stringify(fullPayload, null, 2);
@@ -460,7 +388,7 @@ export default function BackupCenter() {
 
       recordBackupHistory({
         format: silent ? 'AUTO_SAFETY' : 'JSON',
-        collectionsCount: selectedMetas.length,
+        collectionsCount: targetIds.length,
         totalRecords: total,
         approxKb: Math.round(blob.size / 1024),
         fileName,
@@ -469,7 +397,7 @@ export default function BackupCenter() {
       if (!silent) {
         setStatus({
           type: 'success',
-          message: `تم تصدير ${total} سجل من ${selectedMetas.length} قسماً بصيغة JSON بنجاح.`,
+          message: `تم تصدير ${total} سجل من ${targetIds.length} قسماً بصيغة JSON الشاملة بنجاح.`,
         });
       }
     } catch (err) {
@@ -491,28 +419,31 @@ export default function BackupCenter() {
     }
     if (!silent) setBusyAction('export_excel');
     try {
-      const activeUid = auth.currentUser?.uid || authUid;
-      const selectedMetas = BACKUP_COLLECTIONS.filter((c) => targetIds.includes(c.id));
-      const freshData: Record<string, Record<string, any>[]> = {};
-
-      const fetched = await Promise.all(
-        selectedMetas.map(async (meta) => ({
-          id: meta.id,
-          rows: await fetchCollectionHybrid(meta, schoolId, activeUid),
-        }))
-      );
-      for (const { id, rows } of fetched) {
-        freshData[id] = rows;
-      }
-
-      const { workbook, exportedSheetsCount, totalRows } = buildExcelWorkbook(
-        freshData,
+      const snapshot = await collectComprehensiveProjectSnapshot(
         {
           schoolId,
           schoolName,
           directorate,
           academicYear,
-          exportedBy: userProfile?.name || userProfile?.email || auth.currentUser?.email || 'مسؤول المخبر',
+          exportedBy: userProfile?.name || userProfile?.email || auth.currentUser?.email || resolveActiveLabRank(jobTitle, userProfile?.grade),
+        },
+        { includeBinaryChunks: false }
+      );
+
+      const selectedMetas = ALL_PROJECT_SECTIONS.filter((c) => targetIds.includes(c.id));
+      const freshData: Record<string, Record<string, any>[]> = {
+        ...snapshot.collections,
+        ...snapshot.extraSections,
+      };
+
+      const { workbook, exportedSheetsCount, totalRows } = buildExcelWorkbook(
+        freshData,
+        {
+          schoolId: snapshot._meta.schoolId,
+          schoolName,
+          directorate,
+          academicYear,
+          exportedBy: snapshot._meta.exportedBy,
         },
         selectedMetas
       );
@@ -579,7 +510,12 @@ export default function BackupCenter() {
     setBusyAction('parsing_file');
     try {
       const parsed = await parseBackupFile(file);
-      if (Object.keys(parsed.collections).length === 0) {
+      const totalParsedSections =
+        Object.keys(parsed.collections).length +
+        Object.keys(parsed.extraSections).length +
+        (parsed.localFiles?.length ? 1 : 0);
+
+      if (totalParsedSections === 0) {
         setStatus({
           type: 'error',
           message: 'لم يتم العثور على أقسام بيانات صالحة داخل الملف المرفوع.',
@@ -609,67 +545,21 @@ export default function BackupCenter() {
     if (file) processSelectedFile(file);
   };
 
-  // Commit parsed backup into Firestore + SQL API using chunked batches
+  // Commit parsed backup into Firestore + Settings + Local Preferences via comprehensiveDataTransferService
   const executeSmartRestore = async () => {
     if (!pendingImport) return;
     setBusyAction('restoring');
 
     try {
-      const firestoreOps: { colId: string; docId: string; payload: Record<string, any> }[] = [];
-      const sqlSyncOps: {
-        colMeta: BackupCollectionMeta;
-        newItems: Record<string, any>[];
-        updateItems: Record<string, any>[];
-      }[] = [];
+      const summary = await restoreFromParsedPayload(pendingImport, schoolId, {
+        strategy: restoreStrategy,
+        existingDataByCollection: cloudData,
+        onProgress: (processed, total, label) => {
+          setProgress({ processed, total, label });
+        },
+      });
 
-      const activeUid = auth.currentUser?.uid || authUid;
-      const targetScope = getTargetScopes(schoolId, activeUid)[0] || schoolId;
-
-      for (const [colId, items] of Object.entries(pendingImport.collections)) {
-        const colMeta = BACKUP_COLLECTIONS.find((c) => c.id === colId);
-        const existingIdSet = new Set((cloudData[colId] || []).map((d) => String(d.id)));
-        const newForSql: Record<string, any>[] = [];
-        const updateForSql: Record<string, any>[] = [];
-
-        for (const item of items) {
-          const { id, ...rawRest } = item;
-          const rawId = id ? String(id).trim() : '';
-
-          if (restoreStrategy === 'skip_existing' && rawId && existingIdSet.has(rawId)) {
-            continue;
-          }
-
-          const finalId =
-            restoreStrategy === 'append_new' || !rawId
-              ? (typeof crypto !== 'undefined' && crypto.randomUUID
-                  ? crypto.randomUUID()
-                  : `${Date.now()}_${Math.random().toString(36).slice(2, 9)}`)
-              : rawId;
-
-          const cleanPayload = stripUndefined({
-            ...rawRest,
-            id: finalId,
-            updatedAt: serverTimestamp(),
-          });
-
-          firestoreOps.push({ colId, docId: finalId, payload: cleanPayload });
-
-          if (colMeta?.apiEndpoint) {
-            const sqlRecord = stripUndefined({ ...rawRest, id: finalId });
-            if (existingIdSet.has(finalId) && restoreStrategy === 'merge_by_id') {
-              updateForSql.push(sqlRecord);
-            } else {
-              newForSql.push(sqlRecord);
-            }
-          }
-        }
-
-        if (colMeta?.apiEndpoint && (newForSql.length > 0 || updateForSql.length > 0)) {
-          sqlSyncOps.push({ colMeta, newItems: newForSql, updateItems: updateForSql });
-        }
-      }
-
-      if (firestoreOps.length === 0) {
+      if (summary.totalWritten === 0 && summary.localPrefsRestored === 0 && summary.localFilesRestored === 0) {
         setStatus({
           type: 'info',
           message: 'لا توجد سجلات جديدة للاستعادة حسب الاستراتيجية المختارة (كل المعرّفات موجودة مسبقاً).',
@@ -678,65 +568,10 @@ export default function BackupCenter() {
         return;
       }
 
-      const CHUNK_SIZE = 400;
-      let processed = 0;
-      setProgress({ processed: 0, total: firestoreOps.length, label: 'جاري كتابة السجلات في السحابة...' });
-
-      for (let i = 0; i < firestoreOps.length; i += CHUNK_SIZE) {
-        const chunk = firestoreOps.slice(i, i + CHUNK_SIZE);
-        const batch = writeBatch(db);
-
-        for (const op of chunk) {
-          const colRef = getUserCollection(targetScope, op.colId);
-          const docRef = doc(colRef, op.docId);
-          batch.set(docRef, op.payload, { merge: true });
-        }
-
-        await batch.commit();
-        processed += chunk.length;
-        setProgress({ processed, total: firestoreOps.length, label: 'جاري كتابة السجلات في السحابة...' });
-      }
-
-      // Best-effort sync to SQL backend endpoints for hybrid collections
-      for (const { colMeta, newItems, updateItems } of sqlSyncOps) {
-        if (!colMeta.apiEndpoint) continue;
-        try {
-          if (newItems.length > 0) {
-            if (colMeta.supportsBulkPost) {
-              for (let i = 0; i < newItems.length; i += 200) {
-                await fetchWithAuth(`${colMeta.apiEndpoint}/bulk`, {
-                  method: 'POST',
-                  body: JSON.stringify({ items: newItems.slice(i, i + 200) }),
-                });
-              }
-            } else {
-              for (const item of newItems) {
-                await fetchWithAuth(colMeta.apiEndpoint, {
-                  method: 'POST',
-                  body: JSON.stringify(item),
-                });
-              }
-            }
-          }
-          if (updateItems.length > 0 && colMeta.supportsPut) {
-            for (const item of updateItems) {
-              await fetchWithAuth(`${colMeta.apiEndpoint}/${item.id}`, {
-                method: 'PUT',
-                body: JSON.stringify(item),
-              });
-            }
-          }
-        } catch (sqlSyncErr) {
-          console.warn(`SQL restore notice for ${colMeta.id}:`, sqlSyncErr);
-        } finally {
-          queryClient.invalidateQueries({ queryKey: [colMeta.id] });
-        }
-      }
-
       setPendingImport(null);
       setStatus({
         type: 'success',
-        message: `تمت الاستعادة بنجاح: تم حفظ ${firestoreOps.length} سجل عبر ${Object.keys(pendingImport.collections).length} قسماً.`,
+        message: `تمت الاستعادة الشاملة بنجاح: ${summary.totalWritten} سجل سحابي عبر ${summary.sectionsUpdated} قسماً.`,
       });
       await scanCloudCollections();
     } catch (err) {
@@ -748,7 +583,7 @@ export default function BackupCenter() {
     }
   };
 
-  // Safe Reset (Annual logs or Selected collections)
+  // Safe Reset (Annual logs or Selected school collections only — never wipes settings or top-level configs)
   const resetTargetCollections = useMemo(() => {
     if (resetMode === 'annual') {
       return BACKUP_COLLECTIONS.filter((c) => c.annualResetTarget);
@@ -777,29 +612,8 @@ export default function BackupCenter() {
         await handleExportJson(targetIds, true);
       }
 
-      // 1. Delete from SQL endpoints if applicable
+      // 1. Clear local offline caches & invalidate queries
       for (const colMeta of resetTargetCollections) {
-        if (!colMeta.apiEndpoint) continue;
-        try {
-          const items = cloudData[colMeta.id] || [];
-          const ids = items.map((item) => String(item.id)).filter(Boolean);
-          if (ids.length > 0) {
-            if (colMeta.supportsBulkDelete) {
-              for (let i = 0; i < ids.length; i += 200) {
-                await fetchWithAuth(`${colMeta.apiEndpoint}/bulk-delete`, {
-                  method: 'POST',
-                  body: JSON.stringify({ ids: ids.slice(i, i + 200) }),
-                });
-              }
-            } else {
-              for (const id of ids) {
-                await fetchWithAuth(`${colMeta.apiEndpoint}/${id}`, { method: 'DELETE' });
-              }
-            }
-          }
-        } catch (sqlErr) {
-          console.warn(`SQL reset notice for ${colMeta.id}:`, sqlErr);
-        }
         clearCollectionOfflineCaches(colMeta.id, schoolId, activeUid);
         queryClient.invalidateQueries({ queryKey: [colMeta.id] });
       }
@@ -812,7 +626,7 @@ export default function BackupCenter() {
           try {
             const snap = await getDocs(getUserCollection(scopeId, colId));
             snap.docs.forEach((d) => docsToDelete.push(d.ref));
-          } catch {}
+          } catch { /* ignore missing or inaccessible scope collection */ }
         }
       }
 
@@ -846,6 +660,20 @@ export default function BackupCenter() {
   };
 
   const isBusy = busyAction !== null;
+
+  useRegisterPageActions({
+    pageId: 'backup-center',
+    title: 'مركز النسخ الاحتياطي والبيانات',
+    subtitle: `${schoolName || ''} · ${selectedIds.length} قسماً محدداً`,
+    onExportExcel: selectedIds.length > 0 ? () => handleExportExcel() : undefined,
+    exportExcelLabel: 'تصدير مصنف Excel الشامل (.xlsx)',
+    onExportJson: selectedIds.length > 0 ? () => handleExportJson() : undefined,
+    exportJsonLabel: 'تصدير نسخة احتياطية JSON شاملة',
+    onImportFile: () => fileInputRef.current?.click(),
+    importLabel: 'استيراد واستعادة من ملف (Excel / JSON)',
+    isExporting: busyAction === 'export_excel' || busyAction === 'export_json',
+    isImporting: busyAction === 'parsing_file' || busyAction === 'restoring',
+  });
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 pb-24 space-y-8" dir="rtl">
@@ -980,7 +808,7 @@ export default function BackupCenter() {
             <Database size={15} className="text-primary dark:text-dark-primary" />
           </div>
           <div className="text-2xl font-black font-mono tabular-nums text-on-surface dark:text-dark-on-surface">
-            {scanning ? '...' : `${activeCollectionsCount} / ${BACKUP_COLLECTIONS.length}`}
+            {scanning ? '...' : `${activeCollectionsCount} / ${ALL_PROJECT_SECTIONS.length}`}
           </div>
           <div className="text-xs text-secondary/80 dark:text-dark-on-surface/55 tabular-nums">
             مشمول في التصدير: {selectedIds.length} قسماً
@@ -1271,8 +1099,8 @@ export default function BackupCenter() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-outline-variant/20 dark:divide-outline/15">
-                      {Object.entries(pendingImport.collections).map(([colId, rows]) => {
-                        const meta = BACKUP_COLLECTIONS.find((c) => c.id === colId);
+                      {[...Object.entries(pendingImport.collections), ...Object.entries(pendingImport.extraSections)].map(([colId, rows]) => {
+                        const meta = ALL_PROJECT_SECTIONS.find((c) => c.id === colId);
                         const liveCount = cloudData[colId]?.length || 0;
                         return (
                           <tr key={colId}>

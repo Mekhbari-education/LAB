@@ -1,17 +1,15 @@
-import React, { useState, useEffect } from 'react';
+import React, { useMemo, useState } from 'react';
 import { useSchool } from '../context/SchoolContext';
+import { useRegisterPageAi } from '../context/PageAiContext';
+import { useRegisterPageActions } from '../context/PageActionsContext';
 import { 
   Plus, 
   Search, 
   Wrench, 
   Calendar, 
-  AlertTriangle, 
   CheckCircle2, 
   Clock, 
   ChevronRight, 
-  Filter,
-  History,
-  MoreVertical,
   X,
   Save,
   Loader2,
@@ -21,16 +19,14 @@ import {
   Sparkles,
   AlertCircle,
   Hammer,
-  Download,
   Trash2
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { db, getUserCollection, handleFirestoreError, OperationType } from '../firebase';
-import { onSnapshot, query, addDoc, serverTimestamp, updateDoc, doc, orderBy, getDocs, deleteDoc } from 'firebase/firestore';
 import { format, startOfMonth, endOfMonth, eachDayOfInterval, isSameDay, addMonths, subMonths, isToday } from 'date-fns';
 import { ar } from 'date-fns/locale';
 import { cn } from '../lib/utils';
-import { useSqlCollection } from '../hooks/useSqlCollection';
+import { useFirestoreCollection } from '../hooks/useFirestoreCollection';
+import { useFeedback } from '../context/FeedbackContext';
 import { 
   MaintenanceLog, 
   createMaintenanceLog, 
@@ -40,18 +36,17 @@ import {
 import { Equipment } from '../types/equipment';
 
 import { analyzeMaintenance, MaintenanceInsight } from '../services/geminiService';
-import { Link } from 'react-router-dom';
 
 import { PDFService } from '../services/pdfService';
 
 export default function Maintenance() {
-  const { schoolId, schoolName, directorate } = useSchool();
-  const { data: logs, loading: logsLoading, invalidate: invalidateLogs } = 
-    useSqlCollection<MaintenanceLog>('maintenance', '/api/db/maintenance');
+  const { schoolName, directorate } = useSchool();
+  const { notify, confirm } = useFeedback();
+  const { data: logs, invalidate: invalidateLogs } = 
+    useFirestoreCollection<MaintenanceLog>('maintenance');
   const { data: equipment } = 
-    useSqlCollection<Equipment>('equipment', '/api/db/equipment');
+    useFirestoreCollection<Equipment>('equipment');
 
-  const loading = logsLoading;
   const [isAddingLog, setIsAddingLog] = useState(false);
   const [viewMode, setViewMode] = useState<'list' | 'calendar'>('list');
   const [currentMonth, setCurrentMonth] = useState(new Date());
@@ -90,14 +85,16 @@ export default function Maintenance() {
         equipmentName: selectedEquip?.name || 'غير معروف',
         cost: newLog.cost ? String(newLog.cost) : undefined,
       });
+      await invalidateLogs();
       setIsAddingLog(false);
       setNewLog({
         status: 'pending',
         priority: 'medium',
         startDate: new Date().toISOString().split('T')[0]
       });
-    } catch (error) {
-      alert('فشل إضافة سجل الصيانة إلى قاعدة البيانات');
+      notify('تمت إضافة سجل الصيانة بنجاح.', 'success');
+    } catch {
+      notify('فشل إضافة سجل الصيانة.', 'error');
     }
   };
 
@@ -107,17 +104,26 @@ export default function Maintenance() {
         status,
         completionDate: status === 'completed' ? new Date().toISOString().split('T')[0] : undefined
       });
-    } catch (error) {
-      alert('فشل تحديث حالة الصيانة');
+      await invalidateLogs();
+      notify('تم تحديث حالة الصيانة بنجاح.', 'success');
+    } catch {
+      notify('فشل تحديث حالة الصيانة.', 'error');
     }
   };
 
   const deleteLog = async (id: string) => {
-    if (!confirm('هل أنت متأكد من حذف هذا السجل؟')) return;
+    const ok = await confirm({
+      title: 'حذف سجل الصيانة',
+      message: 'هل أنت متأكد من حذف سجل الصيانة هذا؟',
+      confirmLabel: 'حذف السجل',
+    });
+    if (!ok) return;
     try {
       await deleteMaintenanceLog(id);
-    } catch (error) {
-      alert('فشل حذف سجل الصيانة');
+      await invalidateLogs();
+      notify('تم حذف سجل الصيانة.', 'success');
+    } catch {
+      notify('فشل حذف سجل الصيانة.', 'error');
     }
   };
 
@@ -178,7 +184,7 @@ export default function Maintenance() {
         schoolInfo: {
           school: schoolName,
           directorate: directorate,
-          laboratory: 'مخبر العلوم والتكنولوجيا'
+          laboratory: 'مخبر العلوم الفيزيائية و العلوم الطبيعية'
         },
         summaryCards: [
           { label: 'إجمالي البلاغات', value: filteredLogs.length },
@@ -189,6 +195,72 @@ export default function Maintenance() {
       }
     );
   };
+
+  useRegisterPageAi({
+    pageId: 'maintenance-logs',
+    titleAr: 'سجل الصيانة الدورية والأعطال',
+    supportsCamera: true,
+    snapshotSummary: useMemo(
+      () => ({
+        totalLogs: logs.length,
+        pendingCount: logs.filter((l) => l.status === 'pending').length,
+        inProgressCount: logs.filter((l) => l.status === 'in-progress').length,
+        completedCount: logs.filter((l) => l.status === 'completed').length,
+        equipmentCatalogCount: equipment.length,
+        recentLogs: filteredLogs.slice(0, 8).map((l) => ({
+          equipmentName: l.equipmentName,
+          issue: l.issue,
+          priority: l.priority,
+          status: l.status,
+          startDate: l.startDate,
+        })),
+      }),
+      [logs, equipment.length, filteredLogs]
+    ),
+    editableFieldsHint: [
+      { key: 'issue', label: 'وصف العطل أو التدخل المطلوب', currentValue: newLog.issue || '' },
+      { key: 'notes', label: 'ملاحظات تقنية / خطوات الإصلاح', currentValue: newLog.notes || '' },
+    ],
+    onApplyImageInspection: (inspection, editedFields) => {
+      const detected = (editedFields.nameAr || inspection.detectedNameAr || '').toLowerCase();
+      const matched = equipment.find((eq) =>
+        detected && eq.name.toLowerCase().includes(detected)
+      );
+      setNewLog((prev) => ({
+        ...prev,
+        equipmentId: matched?.id || prev.equipmentId,
+        issue:
+          editedFields.status ||
+          inspection.conditionStatus ||
+          editedFields.nameAr ||
+          inspection.detectedNameAr ||
+          prev.issue ||
+          '',
+        notes: editedFields.notes || inspection.hazardNotes || prev.notes || '',
+      }));
+      setIsAddingLog(true);
+      notify('تمت تعبئة بلاغ الصيانة من الفحص البصري للمراجعة والحفظ.', 'success');
+    },
+    onApplyProposal: (proposal, selectedKeys) => {
+      const map = Object.fromEntries(
+        proposal.fields.filter((f) => selectedKeys.includes(f.key)).map((f) => [f.key, f.proposedValue])
+      );
+      setNewLog((prev) => ({
+        ...prev,
+        issue: map.issue || map.nameAr || prev.issue || '',
+        notes: map.notes || proposal.draftText || prev.notes || '',
+      }));
+      setIsAddingLog(true);
+      notify('تم نقل تفاصيل العطل المقترحة إلى نموذج الصيانة للمراجعة والحفظ.', 'success');
+    },
+  });
+
+  useRegisterPageActions({
+    pageId: 'maintenance',
+    title: 'سجل الصيانة والمعايرة',
+    subtitle: 'متابعة الأعطال والتدخلات التقنية وصيانة التجهيزات',
+    onExportPdf: handleExportPDF,
+  });
 
   return (
     <div className="p-4 md:p-8 space-y-8 max-w-7xl mx-auto rtl" dir="rtl">
@@ -237,14 +309,6 @@ export default function Maintenance() {
             تحليل ذكي (AI)
           </button>
 
-          <button 
-            onClick={handleExportPDF}
-            className="flex-1 lg:flex-none flex items-center justify-center p-4 bg-surface-container-low border border-outline/10 rounded-[24px] text-secondary hover:bg-surface-container-high hover:text-primary transition-all shadow-sm"
-            title="تصدير سجلات الصيانة PDF"
-          >
-            <Download size={20} />
-          </button>
-          
           <button 
             onClick={() => setIsAddingLog(true)}
             className="flex-1 lg:flex-none flex items-center justify-center gap-3 px-8 py-4 bg-primary text-white rounded-[24px] font-black shadow-lg shadow-primary/20 hover:scale-[1.03] active:scale-[0.97] transition-all"

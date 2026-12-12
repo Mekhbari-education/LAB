@@ -1,37 +1,31 @@
 import React, { useState, useEffect } from 'react';
 import { useSchool } from '../context/SchoolContext';
-import { 
-  Beaker, 
-  TrendingUp, 
-  AlertTriangle, 
-  Calculator, 
-  History, 
-  Plus, 
-  FileText, 
+import { useUserRole } from '../context/UserRoleContext';
+import {
+  Beaker,
+  AlertTriangle,
+  Plus,
   Sparkles,
   Search,
-  Filter,
   Trash2,
-  Printer,
   CheckCircle,
   Package,
-  Layers,
-  ArrowUp,
-  ArrowDown,
-  ArrowUpDown,
-  Download,
-  FileDown,
-  Eye
+  Layers
 } from 'lucide-react';
-import { motion, AnimatePresence } from 'motion/react';
+import { motion } from 'motion/react';
 import { cn, formatSchoolWithCommune } from '../lib/utils';
-import { useSqlCollection } from '../hooks/useSqlCollection';
+import { useFirestoreCollection } from '../hooks/useFirestoreCollection';
 import { usePdfPreview } from '../context/PdfPreviewContext';
 import { usePrintSettings } from '../context/PrintSettingsContext';
+import { useRegisterPageActions } from '../context/PageActionsContext';
+import { useFeedback } from '../context/FeedbackContext';
 import { PDFService } from '../services/pdfService';
 import { Link } from 'react-router-dom';
 import { ROUTES } from '../config/routes';
-import { buildGlasswareStockCardsHtml } from '../services/glasswareStockCardPrintService';
+import {
+  createGlasswarePrintPreviewData,
+  resolveGlasswareCardSchoolInfo,
+} from '../services/glasswareStockCardPrintService';
 import { 
   GlasswareItem, 
   createGlassware, 
@@ -39,6 +33,143 @@ import {
   updateGlassware, 
   deleteGlassware 
 } from '../lib/api/glassware';
+
+const GlasswareEditableRow = React.memo(function GlasswareEditableRow({
+  item,
+  index,
+  onCommit,
+  onRemove,
+}: {
+  item: GlasswareItem;
+  index: number;
+  onCommit: (id: string, updates: Partial<GlasswareItem>) => void;
+  onRemove: (id: string) => void;
+}) {
+  const [draft, setDraft] = useState({
+    designationFr: item.designationFr || '',
+    nameAr: item.nameAr || '',
+    type: item.type || '',
+    unit: item.unit || 'قطعة',
+    quantity: Number(item.quantity) || 0,
+    location: item.location || '',
+    notes: item.notes || '',
+  });
+
+  useEffect(() => {
+    setDraft({
+      designationFr: item.designationFr || '',
+      nameAr: item.nameAr || '',
+      type: item.type || '',
+      unit: item.unit || 'قطعة',
+      quantity: Number(item.quantity) || 0,
+      location: item.location || '',
+      notes: item.notes || '',
+    });
+  }, [item.id, item.designationFr, item.nameAr, item.type, item.unit, item.quantity, item.location, item.notes]);
+
+  const commitField = <K extends keyof typeof draft>(field: K) => {
+    if (draft[field] !== (item[field] ?? (field === 'quantity' ? 0 : ''))) {
+      onCommit(item.id, { [field]: draft[field] } as Partial<GlasswareItem>);
+    }
+  };
+
+  return (
+    <tr className="hover:bg-primary/[0.02] transition-colors group">
+      <td className="px-6 py-4 text-center font-black text-primary/40 text-xs">
+        {(index + 1).toString().padStart(2, '0')}
+      </td>
+      <td className="px-6 py-4 text-[10px] font-bold text-on-surface/60 font-mono ltr text-left">
+        <input
+          type="text"
+          value={draft.designationFr}
+          onChange={(e) => setDraft(prev => ({ ...prev, designationFr: e.target.value }))}
+          onBlur={() => commitField('designationFr')}
+          className="bg-transparent border-none focus:ring-0 p-0 w-full text-left"
+        />
+      </td>
+      <td className="px-6 py-4 font-black text-primary text-sm">
+        <input
+          type="text"
+          value={draft.nameAr}
+          onChange={(e) => setDraft(prev => ({ ...prev, nameAr: e.target.value }))}
+          onBlur={() => commitField('nameAr')}
+          className="bg-transparent border-none focus:ring-0 p-0 w-full"
+        />
+      </td>
+      <td className="px-6 py-4">
+        <input
+          type="text"
+          value={draft.type}
+          onChange={(e) => setDraft(prev => ({ ...prev, type: e.target.value }))}
+          onBlur={() => commitField('type')}
+          className="bg-transparent border-none focus:ring-0 p-0 w-full text-xs font-bold text-on-surface/60"
+        />
+      </td>
+      <td className="px-6 py-4 text-center">
+        <input
+          type="text"
+          value={draft.unit}
+          onChange={(e) => setDraft(prev => ({ ...prev, unit: e.target.value }))}
+          onBlur={() => commitField('unit')}
+          className="bg-transparent border-none focus:ring-0 p-0 w-12 text-center text-xs font-bold text-on-surface/60"
+        />
+      </td>
+      <td className="px-6 py-4 text-center">
+        <input
+          type="number"
+          value={draft.quantity}
+          onChange={(e) => setDraft(prev => ({ ...prev, quantity: Number(e.target.value) }))}
+          onBlur={() => commitField('quantity')}
+          className="bg-transparent border-none focus:ring-0 p-0 w-12 text-center font-black text-primary"
+        />
+      </td>
+      <td className="px-6 py-4 text-center">
+        <select
+          value={item.status}
+          onChange={(e) => onCommit(item.id, { status: e.target.value as any })}
+          className={cn(
+            "bg-transparent border-none focus:ring-0 p-0 text-xs font-black cursor-pointer",
+            item.status === 'جيدة' ? "text-green-600" : "text-red-600"
+          )}
+        >
+          <option value="جيدة">جيدة</option>
+          <option value="مكسورة">مكسورة</option>
+          <option value="تحتاج إصلاح">تحتاج إصلاح</option>
+          <option value="مفقودة">مفقودة</option>
+        </select>
+      </td>
+      <td className="px-6 py-4">
+        <input
+          type="text"
+          value={draft.location}
+          onChange={(e) => setDraft(prev => ({ ...prev, location: e.target.value }))}
+          onBlur={() => commitField('location')}
+          className="bg-transparent border-none focus:ring-0 p-0 w-full text-xs font-bold text-on-surface/60"
+        />
+      </td>
+      <td className="px-6 py-4">
+        <input
+          type="text"
+          value={draft.notes}
+          onChange={(e) => setDraft(prev => ({ ...prev, notes: e.target.value }))}
+          onBlur={() => commitField('notes')}
+          className="bg-transparent border-none focus:ring-0 p-0 w-full text-xs font-bold text-on-surface/40 italic"
+          placeholder="ملاحظات..."
+        />
+      </td>
+      <td className="px-6 py-4 text-center print:hidden">
+        <button
+          type="button"
+          onClick={() => onRemove(item.id)}
+          className="p-2 text-red-400 hover:text-red-600 hover:bg-red-50 rounded-xl transition-all opacity-0 group-hover:opacity-100"
+          aria-label={`حذف ${item.nameAr}`}
+        >
+          <Trash2 size={16} />
+        </button>
+      </td>
+    </tr>
+  );
+});
 
 const INITIAL_GLASSWARE: Partial<GlasswareItem>[] = [
   { designationFr: 'éprouvette graduée sur pied avec bec verseur 250 ml', nameAr: 'مخبرية مرقمة بحامل وفم مفرغ 250 سل', type: 'مخبرية', unit: 'قطعة', quantity: 2, status: 'جيدة', location: 'الخزانة', notes: '' },
@@ -69,44 +200,59 @@ const INITIAL_GLASSWARE: Partial<GlasswareItem>[] = [
 ];
 
 export default function GlasswareBreakage({ isNested = false }: { isNested?: boolean }) {
-  const { schoolId, schoolName, directorate, commune, academicYear } = useSchool();
+  const { schoolName, directorate, commune, academicYear, jobTitle, educationLevel, schoolLogo } = useSchool();
+  const { userProfile } = useUserRole();
   const { openPdfPreview } = usePdfPreview();
   const { openPrintPreview } = usePrintSettings();
-  const { data: items, loading, invalidate } = 
-    useSqlCollection<GlasswareItem>('glassware_inventory', '/api/db/glassware');
+  const { notify, confirm } = useFeedback();
+  const { data: items, invalidate } = 
+    useFirestoreCollection<GlasswareItem>('glassware_inventory');
 
   const [searchTerm, setSearchTerm] = useState('');
   const [filterType, setFilterType] = useState('');
-  const [isAdding, setIsAdding] = useState(false);
-  const [sortField, setSortField] = useState<keyof GlasswareItem | 'none'>('none');
-  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc');
+  const [sortField] = useState<keyof GlasswareItem | 'none'>('none');
+  const [sortDirection] = useState<'asc' | 'desc'>('asc');
 
   const handleSeedData = async () => {
     if (items.length > 0) {
-      if (!confirm('قاعدة البيانات تحتوي بالفعل على بيانات. هل تريد إضافة النماذج الافتراضية أيضاً؟')) return;
+      const ok = await confirm({
+        title: 'إضافة نماذج الزجاجيات',
+        message: 'السجل يحتوي بالفعل على بيانات. هل تريد إضافة النماذج الافتراضية أيضاً؟',
+        confirmLabel: 'إضافة النماذج',
+        tone: 'warning',
+      });
+      if (!ok) return;
     }
     try {
       await createGlasswareBulk(INITIAL_GLASSWARE);
-      alert('تمت إضافة 25 صنف بنجاح إلى قاعدة بيانات PostgreSQL!');
-    } catch (error) {
-      alert('حدث خطأ أثناء إضافة النماذج');
+      await invalidate();
+      notify('تمت إضافة 25 صنف بنجاح إلى سجل الزجاجيات!', 'success');
+    } catch {
+      notify('حدث خطأ أثناء إضافة النماذج.', 'error');
     }
   };
 
   const handleUpdateItem = async (id: string, updates: Partial<GlasswareItem>) => {
     try {
       await updateGlassware(id, updates);
-    } catch (error) {
-      alert('فشل تحديث الصنف');
+    } catch {
+      notify('فشل تحديث الصنف.', 'error');
     }
   };
 
   const handleRemoveItem = async (id: string) => {
-    if (!confirm('هل أنت متأكد من حذف هذا الصنف؟')) return;
+    const ok = await confirm({
+      title: 'حذف صنف زجاجي',
+      message: 'هل أنت متأكد من حذف هذا الصنف من سجل الزجاجيات؟',
+      confirmLabel: 'حذف',
+    });
+    if (!ok) return;
     try {
       await deleteGlassware(id);
-    } catch (error) {
-      alert('فشل حذف الصنف');
+      await invalidate();
+      notify('تم حذف الصنف بنجاح.', 'success');
+    } catch {
+      notify('فشل حذف الصنف.', 'error');
     }
   };
 
@@ -122,8 +268,10 @@ export default function GlasswareBreakage({ isNested = false }: { isNested?: boo
         location: 'المخبر',
         notes: ''
       });
-    } catch (error) {
-      alert('فشل إضافة الصنف');
+      await invalidate();
+      notify('تمت إضافة قطعة جديدة.', 'success');
+    } catch {
+      notify('فشل إضافة الصنف.', 'error');
     }
   };
 
@@ -185,7 +333,7 @@ export default function GlasswareBreakage({ isNested = false }: { isNested?: boo
     const reportData = getGlasswareReportData();
     PDFService.exportLabReportWord({
       ...reportData,
-      fileName: `glassware_inventory_${new Date().toISOString().split('T')[0]}.doc`
+      fileName: `glassware_inventory_${new Date().toISOString().split('T')[0]}.docx`
     });
   };
 
@@ -238,6 +386,48 @@ export default function GlasswareBreakage({ isNested = false }: { isNested?: boo
   const brokenCount = items.filter(i => i.status === 'مكسورة').length;
   const goodCount = items.filter(i => i.status === 'جيدة').length;
 
+  useRegisterPageActions({
+    pageId: 'glassware-breakage',
+    title: 'سجل جرد الزجاجيات والكسور المخبرية',
+    subtitle: 'متابعة الأدوات الزجاجية وحساب القيمة المالية للفواقد',
+    priority: isNested ? 2 : 1,
+    onPrintPreview: handlePrint,
+    printPreviewLabel: 'معاينة وطباعة القائمة',
+    onPdfPreview: handlePreviewPdf,
+    onDirectPrint: handlePrint,
+    extraPrintItems: [
+      {
+        id: 'glassware-breakage-cards',
+        label: 'طباعة بطاقات المخزون',
+        icon: 'cards',
+        badge: items.length,
+        disabled: items.length === 0,
+        onClick: async () => {
+          if (!items.length) return;
+          const cardSchoolInfo = await resolveGlasswareCardSchoolInfo({
+            schoolName,
+            directorate,
+            commune,
+            academicYear,
+            jobTitle,
+            userGrade: userProfile?.grade,
+            educationLevel: userProfile?.educationLevel || educationLevel,
+            schoolLogo,
+          });
+          openPrintPreview(
+            createGlasswarePrintPreviewData({
+              items,
+              schoolInfo: cardSchoolInfo,
+              title: `بطاقات مخزون الزجاجيات (${items.length} صنف)`,
+            })
+          );
+        },
+      },
+    ],
+    onExportPdf: handleExportPdf,
+    onExportWord: handleDownloadWord,
+  });
+
   return (
     <div className={cn("space-y-8 max-w-7xl mx-auto pb-24 rtl font-sans", !isNested && "px-6")} dir="rtl">
       {/* Official Header (Print Only) */}
@@ -252,7 +442,7 @@ export default function GlasswareBreakage({ isNested = false }: { isNested?: boo
             <p className="font-bold text-sm">وزارة التربية الوطنية</p>
           </div>
           <div className="text-left text-sm font-bold">
-            <p>السنة الدراسية: {academicYear || '2025/2026'}</p>
+            <p>السنة الدراسية: {academicYear || '2026/2027'}</p>
           </div>
         </div>
         <h2 className="text-center text-2xl font-black underline mt-6">جرد مخزون الزجاجيات — مخبر الوسائل التعليمية</h2>
@@ -271,30 +461,6 @@ export default function GlasswareBreakage({ isNested = false }: { isNested?: boo
           </div>
           
           <div className="flex flex-wrap gap-3 relative z-10">
-            <button 
-              onClick={handleDownloadWord}
-              className="bg-blue-500/10 text-blue-700 dark:text-blue-300 border-2 border-blue-500/30 px-5 py-3 rounded-full font-black flex items-center gap-2 hover:bg-blue-500 hover:text-white transition-all shadow-md active:scale-95 text-sm"
-              title="تنزيل الجرد كملف Word (.doc) رسمي بنفس تفاصيل الـ PDF"
-            >
-              <FileDown size={18} />
-              تحميل Word
-            </button>
-            <button 
-              onClick={handleExportPdf}
-              className="bg-primary/10 text-primary border-2 border-primary/20 px-5 py-3 rounded-full font-black flex items-center gap-2 hover:bg-primary hover:text-white transition-all shadow-md active:scale-95 text-sm"
-              title="تنزيل الجرد كملف PDF رسمي"
-            >
-              <Download size={18} />
-              تحميل PDF
-            </button>
-            <button 
-              onClick={handlePreviewPdf}
-              className="bg-surface text-secondary border-2 border-outline/10 px-5 py-3 rounded-full font-black flex items-center gap-2 hover:bg-secondary/10 hover:text-primary transition-all shadow-md active:scale-95 text-sm"
-              title="معاينة ملف PDF بملء الشاشة"
-            >
-              <Eye size={18} />
-              معاينة
-            </button>
             <Link
               to={ROUTES.GLASSWARE_STORE}
               className="bg-sky-600 text-white px-5 py-3 rounded-full font-black flex items-center gap-2 hover:bg-sky-700 transition-all shadow-md active:scale-95 text-sm"
@@ -303,35 +469,6 @@ export default function GlasswareBreakage({ isNested = false }: { isNested?: boo
               مخزن الزجاجيات والنماذج المصورة
             </Link>
             <button
-              onClick={() => {
-                if (!items.length) return;
-                const html = buildGlasswareStockCardsHtml(items, {
-                  schoolName,
-                  directorate,
-                  commune,
-                  academicYear,
-                });
-                openPrintPreview({
-                  title: `بطاقات مخزون الزجاجيات (${items.length} صنف)`,
-                  type: 'custom',
-                  customHtml: html,
-                  suggestedPaperSize: 'a5',
-                  suggestedOrientation: 'portrait',
-                });
-              }}
-              className="bg-surface text-primary border-2 border-primary/20 px-5 py-3 rounded-full font-black flex items-center gap-2 hover:bg-primary/5 transition-all shadow-md active:scale-95 text-sm"
-            >
-              <Printer size={18} />
-              طباعة بطاقات المخزون
-            </button>
-            <button 
-              onClick={handlePrint}
-              className="bg-surface text-primary border-2 border-primary/10 px-5 py-3 rounded-full font-black flex items-center gap-2 hover:bg-primary/5 transition-all shadow-md active:scale-95 text-sm"
-            >
-              <Printer size={18} />
-              طباعة القائمة
-            </button>
-            <button 
               onClick={handleSeedData}
               className="bg-surface text-primary border-2 border-primary/10 px-5 py-3 rounded-full font-black flex items-center gap-2 hover:bg-primary/5 transition-all shadow-md active:scale-95 text-sm"
             >
@@ -424,102 +561,15 @@ export default function GlasswareBreakage({ isNested = false }: { isNested?: boo
               </tr>
             </thead>
             <tbody className="divide-y divide-outline/5">
-              <AnimatePresence mode="popLayout">
-                {filteredItems.map((item, index) => (
-                  <motion.tr 
-                    layout
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    exit={{ opacity: 0 }}
-                    key={item.id}
-                    className="hover:bg-primary/[0.02] transition-colors group"
-                  >
-                    <td className="px-6 py-4 text-center font-black text-primary/40 text-xs">
-                      {(index + 1).toString().padStart(2, '0')}
-                    </td>
-                    <td className="px-6 py-4 text-[10px] font-bold text-on-surface/60 font-mono ltr text-left">
-                      <input 
-                        type="text"
-                        value={item.designationFr}
-                        onChange={(e) => handleUpdateItem(item.id, { designationFr: e.target.value })}
-                        className="bg-transparent border-none focus:ring-0 p-0 w-full text-left"
-                      />
-                    </td>
-                    <td className="px-6 py-4 font-black text-primary text-sm">
-                      <input 
-                        type="text"
-                        value={item.nameAr}
-                        onChange={(e) => handleUpdateItem(item.id, { nameAr: e.target.value })}
-                        className="bg-transparent border-none focus:ring-0 p-0 w-full"
-                      />
-                    </td>
-                    <td className="px-6 py-4">
-                      <input 
-                        type="text"
-                        value={item.type}
-                        onChange={(e) => handleUpdateItem(item.id, { type: e.target.value })}
-                        className="bg-transparent border-none focus:ring-0 p-0 w-full text-xs font-bold text-on-surface/60"
-                      />
-                    </td>
-                    <td className="px-6 py-4 text-center">
-                      <input 
-                        type="text"
-                        value={item.unit}
-                        onChange={(e) => handleUpdateItem(item.id, { unit: e.target.value })}
-                        className="bg-transparent border-none focus:ring-0 p-0 w-12 text-center text-xs font-bold text-on-surface/60"
-                      />
-                    </td>
-                    <td className="px-6 py-4 text-center">
-                      <input 
-                        type="number"
-                        value={item.quantity}
-                        onChange={(e) => handleUpdateItem(item.id, { quantity: Number(e.target.value) })}
-                        className="bg-transparent border-none focus:ring-0 p-0 w-12 text-center font-black text-primary"
-                      />
-                    </td>
-                    <td className="px-6 py-4 text-center">
-                      <select 
-                        value={item.status}
-                        onChange={(e) => handleUpdateItem(item.id, { status: e.target.value as any })}
-                        className={cn(
-                          "bg-transparent border-none focus:ring-0 p-0 text-xs font-black cursor-pointer",
-                          item.status === 'جيدة' ? "text-green-600" : "text-red-600"
-                        )}
-                      >
-                        <option value="جيدة">جيدة</option>
-                        <option value="مكسورة">مكسورة</option>
-                        <option value="تحتاج إصلاح">تحتاج إصلاح</option>
-                        <option value="مفقودة">مفقودة</option>
-                      </select>
-                    </td>
-                    <td className="px-6 py-4">
-                      <input 
-                        type="text"
-                        value={item.location}
-                        onChange={(e) => handleUpdateItem(item.id, { location: e.target.value })}
-                        className="bg-transparent border-none focus:ring-0 p-0 w-full text-xs font-bold text-on-surface/60"
-                      />
-                    </td>
-                    <td className="px-6 py-4">
-                      <input 
-                        type="text"
-                        value={item.notes}
-                        onChange={(e) => handleUpdateItem(item.id, { notes: e.target.value })}
-                        className="bg-transparent border-none focus:ring-0 p-0 w-full text-xs font-bold text-on-surface/40 italic"
-                        placeholder="ملاحظات..."
-                      />
-                    </td>
-                    <td className="px-6 py-4 text-center print:hidden">
-                      <button 
-                        onClick={() => handleRemoveItem(item.id)}
-                        className="p-2 text-red-400 hover:text-red-600 hover:bg-red-50 rounded-xl transition-all opacity-0 group-hover:opacity-100"
-                      >
-                        <Trash2 size={16} />
-                      </button>
-                    </td>
-                  </motion.tr>
-                ))}
-              </AnimatePresence>
+              {filteredItems.map((item, index) => (
+                <GlasswareEditableRow
+                  key={item.id}
+                  item={item}
+                  index={index}
+                  onCommit={handleUpdateItem}
+                  onRemove={handleRemoveItem}
+                />
+              ))}
             </tbody>
           </table>
         </div>

@@ -1,46 +1,41 @@
 import React, { useState, useEffect } from 'react';
 import { useSchool } from '../context/SchoolContext';
-import { useUserRole } from '../context/UserRoleContext';
-import { onSnapshot, query, updateDoc, doc, orderBy, limit, addDoc, serverTimestamp } from 'firebase/firestore';
-import { db, getUserCollection, auth } from '../firebase';
-import { 
-  CheckCircle2, 
-  XCircle, 
-  Clock, 
-  FileCheck, 
-  Calendar, 
-  Users, 
-  BarChart3, 
-  GraduationCap, 
-  FlaskConical, 
-  Search, 
-  Check, 
-  X, 
-  MessageSquare, 
-  ChevronRight, 
-  Printer, 
+import { onSnapshot, updateDoc, doc } from 'firebase/firestore';
+import { getUserCollection, auth } from '../firebase';
+import {
+  CheckCircle2,
+  Clock,
+  FileCheck,
+  Calendar,
+  Users,
+  BarChart3,
+  GraduationCap,
+  FlaskConical,
+  Search,
+  Check,
+  X,
+  MessageSquare,
   AlertTriangle,
   FileText,
   SlidersHorizontal,
-  Eye,
   ExternalLink
 } from 'lucide-react';
 import { Helmet } from 'react-helmet-async';
-import { motion, AnimatePresence } from 'motion/react';
-import { cn } from '../lib/utils';
+import { motion } from 'motion/react';
+import { cn, resolveActiveLabRank } from '../lib/utils';
 import { Link } from 'react-router-dom';
 import { ROUTES } from '../config/routes';
+import { readScopedOfflineCache } from '../lib/api/hybridCollection';
 
 export default function CensorPortal() {
-  const { schoolId, schoolName } = useSchool();
-  const { setRole } = useUserRole();
+  const { schoolId, schoolName, jobTitle } = useSchool();
 
   const [activeTab, setActiveTab] = useState<'requests' | 'reports' | 'stats' | 'breakages'>('requests');
   const [requests, setRequests] = useState<any[]>([]);
   const [dailyReports, setDailyReports] = useState<any[]>([]);
   const [breakages, setBreakages] = useState<any[]>([]);
   const [searchTerm, setSearchTerm] = useState('');
-  const [filterStatus, setFilterStatus] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
+  const [filterStatus, setFilterStatus] = useState<'all' | 'pending' | 'approved' | 'completed' | 'rejected'>('all');
 
   // Modal for censor feedback
   const [selectedRequest, setSelectedRequest] = useState<any | null>(null);
@@ -64,10 +59,8 @@ export default function CensorPortal() {
         const unsubReports = onSnapshot(getUserCollection(schoolId, 'daily_reports'), (snap) => {
           setDailyReports(snap.docs.map(d => ({ id: d.id, ...d.data() })));
         }, () => {
-          try {
-            const cached = JSON.parse(localStorage.getItem('offline_daily_reports') || '[]');
-            if (cached.length) setDailyReports(cached);
-          } catch {}
+          const cached = readScopedOfflineCache<any>('daily_reports');
+          if (cached.length) setDailyReports(cached);
         });
 
         // 3. Listen to Safety/Breakage Incidents
@@ -81,15 +74,9 @@ export default function CensorPortal() {
           unsubBreakages();
         };
       } else {
-        // Offline / Role session without direct auth user
-        try {
-          const storedReqs = JSON.parse(localStorage.getItem('offline_activity_requests') || '[]');
-          setRequests(storedReqs);
-          const storedReports = JSON.parse(localStorage.getItem('offline_daily_reports') || '[]');
-          setDailyReports(storedReports);
-          const storedBreakages = JSON.parse(localStorage.getItem('offline_safety_incidents') || '[]');
-          setBreakages(storedBreakages);
-        } catch {}
+        setRequests(readScopedOfflineCache<any>('activity_requests'));
+        setDailyReports(readScopedOfflineCache<any>('daily_reports'));
+        setBreakages(readScopedOfflineCache<any>('safety_incidents'));
       }
     } catch (e) {
       console.warn('Realtime listener fallback for CensorPortal', e);
@@ -197,6 +184,7 @@ export default function CensorPortal() {
   // Metrics computation
   const pendingCount = requests.filter(r => r.status === 'pending' || !r.status).length;
   const approvedCount = requests.filter(r => r.status === 'approved').length;
+  const completedCount = requests.filter(r => r.status === 'completed').length;
   const reportsAwaitingVisa = dailyReports.filter(r => !r.censorVisa && !r.observations?.supervisorNotes).length;
 
   // Filtered requests
@@ -208,6 +196,7 @@ export default function CensorPortal() {
     
     if (filterStatus === 'pending') return matchesSearch && (r.status === 'pending' || !r.status);
     if (filterStatus === 'approved') return matchesSearch && r.status === 'approved';
+    if (filterStatus === 'completed') return matchesSearch && r.status === 'completed';
     if (filterStatus === 'rejected') return matchesSearch && r.status === 'rejected';
     return matchesSearch;
   });
@@ -434,6 +423,15 @@ export default function CensorPortal() {
               >
                 معتمد ({approvedCount})
               </button>
+              <button
+                onClick={() => setFilterStatus('completed')}
+                className={cn(
+                  "px-3 py-1.5 text-xs font-bold rounded-xl transition-all",
+                  filterStatus === 'completed' ? "bg-sky-600 text-white shadow-sm font-black" : "text-secondary hover:text-primary"
+                )}
+              >
+                منفذة ({completedCount})
+              </button>
             </div>
           </div>
 
@@ -448,9 +446,10 @@ export default function CensorPortal() {
           ) : (
             <div className="grid grid-cols-1 gap-4">
               {filteredRequests.map((req) => {
+                const isCompleted = req.status === 'completed';
                 const isApproved = req.status === 'approved';
                 const isRejected = req.status === 'rejected';
-                const isPending = !isApproved && !isRejected;
+                const isPending = !isCompleted && !isApproved && !isRejected;
 
                 return (
                   <div
@@ -467,12 +466,13 @@ export default function CensorPortal() {
                           <span
                             className={cn(
                               "text-[10px] font-black px-2.5 py-0.5 rounded-full border",
+                              isCompleted && "bg-sky-50 text-sky-800 border-sky-300 dark:bg-sky-950/60 dark:text-sky-200 dark:border-sky-800",
                               isApproved && "bg-emerald-50 text-emerald-800 border-emerald-300 dark:bg-emerald-950/60 dark:text-emerald-200 dark:border-emerald-800",
                               isRejected && "bg-error/10 text-error border-error/30",
                               isPending && "bg-amber-100 text-amber-900 border-amber-300 dark:bg-amber-950 dark:text-amber-200"
                             )}
                           >
-                            {isApproved ? 'معتمد' : isRejected ? 'مرفوض' : 'في انتظار التأشيرة'}
+                            {isCompleted ? 'منفذة بالتقرير' : isApproved ? 'معتمد' : isRejected ? 'مرفوض' : 'في انتظار التأشيرة'}
                           </span>
                         </div>
                         <p className="text-xs text-secondary mt-1 flex items-center gap-2 flex-wrap">
@@ -589,7 +589,7 @@ export default function CensorPortal() {
                         تقرير يوم: {report.date} ({report.dayName || 'سجل الحصص'})
                       </h3>
                       <p className="text-xs text-secondary mt-0.5">
-                        عدد الحصص المنجزة: <strong>{report.sessions?.length || 0}</strong> • مسؤول المخبر: {report.sender || 'محرر التقرير'}
+                        عدد الحصص المنجزة: <strong>{report.sessions?.length || 0}</strong> • {resolveActiveLabRank(jobTitle)}: {report.sender || 'محرر التقرير'}
                       </p>
                     </div>
 

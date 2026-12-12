@@ -1,28 +1,19 @@
 import React, { useState, useEffect } from 'react';
 import { useSchool } from '../context/SchoolContext';
-import { useUserRole } from '../context/UserRoleContext';
-import { onSnapshot, query, updateDoc, doc, orderBy, limit, addDoc, serverTimestamp } from 'firebase/firestore';
-import { db, getUserCollection, auth } from '../firebase';
-import { 
-  Wallet, 
-  Package, 
-  FileCheck, 
-  Coins, 
-  TrendingUp, 
-  CheckCircle2, 
-  Clock, 
-  Plus, 
-  Printer, 
-  FileText, 
-  Trash2, 
-  ArrowLeft, 
-  Building2, 
-  Sparkles, 
-  Calendar, 
-  AlertTriangle,
+import { onSnapshot, addDoc, serverTimestamp } from 'firebase/firestore';
+import { getUserCollection, auth } from '../firebase';
+import {
+  Wallet,
+  Package,
+  Coins,
+  Plus,
+  Printer,
+  FileText,
+  Trash2,
+  ArrowLeft,
+  Sparkles,
   FileSpreadsheet,
   Layers,
-  Search,
   ExternalLink,
   Beaker,
   Scale,
@@ -38,7 +29,6 @@ import { usePrintSettings } from '../context/PrintSettingsContext';
 export default function EconomistPortal() {
   const { schoolId, schoolName, directorate, commune } = useSchool();
   const { openPrintPreview } = usePrintSettings();
-  const { setRole } = useUserRole();
   const navigate = useNavigate();
 
   const [activeTab, setActiveTab] = useState<'budget' | 'inventory' | 'consumables' | 'scrapping' | 'templates'>('budget');
@@ -48,7 +38,6 @@ export default function EconomistPortal() {
   const [equipmentList, setEquipmentList] = useState<any[]>([]);
   const [consumablesList, setConsumablesList] = useState<any[]>([]);
   const [scrappingRecords, setScrappingRecords] = useState<any[]>([]);
-  const [searchTerm, setSearchTerm] = useState('');
 
   // Modal for new purchase requisition
   const [isNewPurchaseModalOpen, setIsNewPurchaseModalOpen] = useState(false);
@@ -483,7 +472,7 @@ export default function EconomistPortal() {
                 className="p-5 rounded-2xl bg-surface-container-lowest border border-outline/10 hover:border-purple-500/40 hover:shadow-md transition-all cursor-pointer group"
               >
                 <Package size={24} className="text-emerald-600 mb-2 group-hover:scale-110 transition-transform" />
-                <h4 className="text-sm font-bold text-primary mb-1">سجل العتاد والأدوات المخبرية</h4>
+                <h4 className="text-sm font-bold text-primary mb-1">سجل الوسائل التعليمية والأدوات المخبرية</h4>
                 <p className="text-xs text-on-surface/70">
                   معاينة إجمالي عتاد الفيزياء، الكيمياء، وعلوم الحياة والتوزيع في القاعات.
                 </p>

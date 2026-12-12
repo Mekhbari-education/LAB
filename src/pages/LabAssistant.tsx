@@ -1,23 +1,21 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { 
-  Sparkles, 
-  Send, 
-  Bot, 
-  User, 
-  RefreshCw, 
-  ShieldAlert, 
-  FlaskConical, 
-  Book, 
+import {
+  Sparkles,
+  Send,
+  Bot,
+  User,
+  RefreshCw,
+  ShieldAlert,
+  FlaskConical,
+  Book,
   Calculator,
   MessageSquare,
-  X,
-  Camera,
-  ImageIcon,
-  Search
+  Camera
 } from 'lucide-react';
-import { motion, AnimatePresence } from 'motion/react';
+import { motion } from 'motion/react';
 import { cn } from '../lib/utils';
 import { chatWithLabAssistant, analyzeLabImage } from '../services/geminiService';
+import UserAiKeyQuickPrompt from '../components/UserAiKeyQuickPrompt';
 
 
 interface Message {
@@ -72,7 +70,7 @@ export default function LabAssistant() {
         } else {
           setMessages(prev => [...prev, { role: 'model', parts: 'عذراً، لم أتمكن من التعرف على محتوى الصورة بشكل دقيق. يرجى محاولة تصوير العنصر بشكل أوضح.' }]);
         }
-      } catch (error) {
+      } catch {
         setMessages(prev => [...prev, { role: 'model', parts: 'حدث خطأ أثناء تحليل الصورة.' }]);
       } finally {
         setLoading(false);
@@ -93,7 +91,7 @@ export default function LabAssistant() {
     try {
       const response = await chatWithLabAssistant(newMessages);
       setMessages(prev => [...prev, { role: 'model', parts: response }]);
-    } catch (error) {
+    } catch {
       setMessages(prev => [...prev, { role: 'model', parts: 'عذراً، حدث خطأ. حاول مرة أخرى.' }]);
     } finally {
       setLoading(false);
@@ -122,6 +120,10 @@ export default function LabAssistant() {
           <RefreshCw size={20} />
         </button>
       </header>
+
+      <div className="mb-4 shrink-0">
+        <UserAiKeyQuickPrompt />
+      </div>
 
       <main className="flex-1 overflow-hidden bg-surface rounded-[40px] border border-outline/10 shadow-sm flex flex-col relative">
         {/* Messages Stage */}

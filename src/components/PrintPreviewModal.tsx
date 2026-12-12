@@ -1,32 +1,29 @@
-import React, { useState, useRef, useEffect, useMemo } from 'react';
+import { useState, useRef, useEffect, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { 
-  Printer, 
-  Download, 
-  FileDown, 
-  X, 
-  Sliders, 
-  FileText, 
-  Check, 
-  RotateCcw, 
-  Palette, 
-  Layout, 
-  Eye, 
-  ZoomIn, 
-  ZoomOut, 
-  Save, 
-  RefreshCw, 
+import {
+  Printer,
+  Download,
+  FileDown,
+  X,
+  Sliders,
+  Check,
+  RotateCcw,
+  Palette,
+  Layout,
+  Eye,
+  ZoomIn,
+  ZoomOut,
+  Save,
   FileSpreadsheet,
   Copy,
   ExternalLink,
-  Stamp,
   Heading,
   Layers,
   Sparkles,
-  ShieldCheck,
   CheckCheck
 } from 'lucide-react';
 import { usePrintSettings } from '../context/PrintSettingsContext';
+import { useSchool } from '../context/SchoolContext';
 import { usePdfPreview } from '../context/PdfPreviewContext';
 import { PrintService } from '../services/printService';
 import { PDFService } from '../services/pdfService';
@@ -41,9 +38,14 @@ import {
   PrintHeaderStyle,
   PrintWatermark,
   PrintBorderStyle,
-  PrintLineHeight
+  PrintLineHeight,
+  StockCardPrintOptions,
+  StockCardSides,
+  StockCardSignersMode,
+  StockCardAccentTheme,
+  DEFAULT_STOCK_CARD_PRINT_OPTIONS
 } from '../types/printSettings';
-import { formatSchoolWithCommune } from '../lib/utils';
+import { formatSchoolWithCommune, resolveActiveLabRank } from '../lib/utils';
 import logo from '/ministry-logo.png';
 
 export default function PrintPreviewModal() {
@@ -55,7 +57,9 @@ export default function PrintPreviewModal() {
     updateSettings,
     saveSettingsToCloud
   } = usePrintSettings();
+  const { jobTitle } = useSchool();
   const { openPdfPreview } = usePdfPreview();
+  const activeLabRank = resolveActiveLabRank(jobTitle, globalSettings.signatures.labManagerTitle);
 
   // Local overrides for this specific print preview session
   const [localOrientation, setLocalOrientation] = useState<PrintOrientation | null>(null);
@@ -82,9 +86,12 @@ export default function PrintPreviewModal() {
   const [localCopies, setLocalCopies] = useState<number>(1);
   const [localSignersCount, setLocalSignersCount] = useState<number | null>(null);
   const [localShowNazir, setLocalShowNazir] = useState<boolean | null>(null);
+  const [localShowEconomist, setLocalShowEconomist] = useState<boolean | null>(null);
+  const [localEconomistTitle, setLocalEconomistTitle] = useState<string | null>(null);
   const [localShowTeacher, setLocalShowTeacher] = useState<boolean | null>(null);
   const [localShowInspector, setLocalShowInspector] = useState<boolean | null>(null);
   const [localFontFamily, setLocalFontFamily] = useState<'Cairo' | 'Amiri' | 'ManaraDocs' | 'system' | null>(null);
+  const [stockCardOptions, setStockCardOptions] = useState<StockCardPrintOptions>(DEFAULT_STOCK_CARD_PRINT_OPTIONS);
 
   // Operation States
   const [isPrinting, setIsPrinting] = useState(false);
@@ -96,10 +103,23 @@ export default function PrintPreviewModal() {
 
   // Viewport & Zoom Controls
   const [zoom, setZoom] = useState<number>(100);
-  const [showSettingsDrawer, setShowSettingsDrawer] = useState<boolean>(true);
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false
+  );
+  const [showSettingsDrawer, setShowSettingsDrawer] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true
+  );
   const [activeSettingsTab, setActiveSettingsTab] = useState<'layout' | 'style' | 'watermark' | 'header' | 'signatures'>('layout');
   const [viewMode, setViewMode] = useState<'custom' | 'structured'>('custom');
+  const [previewPageSide, setPreviewPageSide] = useState<'front' | 'back'>('front');
   const printContainerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onResize = () => setIsMobileViewport(window.innerWidth < 768);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   // Reset local overrides when new preview data opens
   useEffect(() => {
@@ -113,8 +133,15 @@ export default function PrintPreviewModal() {
       setLocalShowSignatures(null);
       setLocalHeaderStyle(null);
       setLocalTableStriped(null);
+      const hasCardPreview = Boolean(
+        previewData.stockCardKind ||
+        previewData.customHtml?.includes('pcard') ||
+        previewData.customHtml?.includes('ph-container')
+      );
       setLocalHighContrast(null);
-      setLocalStampSpace(null);
+      setLocalStampSpace(
+        hasCardPreview ? (previewData.defaultStockCardOptions?.showStampBox ?? true) : null
+      );
       setLocalWatermark(null);
       setLocalCustomWatermark('');
       setLocalGutterMm(null);
@@ -126,10 +153,20 @@ export default function PrintPreviewModal() {
       setLocalCopies(1);
       setLocalSignersCount(null);
       setLocalShowNazir(null);
+      setLocalShowEconomist(null);
+      setLocalEconomistTitle(null);
       setLocalShowTeacher(null);
       setLocalShowInspector(null);
       setLocalFontFamily(null);
-      setZoom(100);
+      setStockCardOptions({
+        ...DEFAULT_STOCK_CARD_PRINT_OPTIONS,
+        ...(previewData.defaultStockCardOptions || {})
+      });
+      setActiveSettingsTab('layout');
+      setViewMode('custom');
+      setPreviewPageSide('front');
+      setZoom(typeof window !== 'undefined' && window.innerWidth < 768 ? 60 : 100);
+      setShowSettingsDrawer(typeof window !== 'undefined' ? window.innerWidth >= 768 : true);
       setCopiedHtml(false);
     }
   }, [previewData]);
@@ -146,7 +183,7 @@ export default function PrintPreviewModal() {
   const headerStyle = localHeaderStyle || globalSettings.institution.headerStyle || 'official';
   const tableStriped = localTableStriped !== null ? localTableStriped : globalSettings.appearance.tableStriped;
   const highContrast = localHighContrast !== null ? localHighContrast : globalSettings.appearance.highContrastBorders;
-  const stampSpace = localStampSpace !== null ? localStampSpace : globalSettings.signatures.reserveStampSpace;
+  const stampSpace = localStampSpace !== null ? localStampSpace : (globalSettings.signatures.reserveStampSpace ?? true);
 
   const watermark = localWatermark !== null ? localWatermark : (globalSettings.appearance?.watermark || 'none');
   const watermarkText = watermark === 'custom' 
@@ -172,6 +209,8 @@ export default function PrintPreviewModal() {
   const copies = localCopies || 1;
   const signersCount = localSignersCount !== null ? localSignersCount : (globalSettings.signatures?.signersCount || 3);
   const showNazir = localShowNazir !== null ? localShowNazir : (globalSettings.signatures?.showNazir ?? true);
+  const showEconomist = localShowEconomist !== null ? localShowEconomist : (globalSettings.signatures?.showEconomist ?? false);
+  const economistTitle = localEconomistTitle !== null ? localEconomistTitle : (globalSettings.signatures?.economistTitle || 'المقتصد / المسير المالي');
   const showTeacher = localShowTeacher !== null ? localShowTeacher : (globalSettings.signatures?.showTeacher ?? false);
   const showInspector = localShowInspector !== null ? localShowInspector : (globalSettings.signatures?.showInspector ?? false);
 
@@ -208,9 +247,12 @@ export default function PrintPreviewModal() {
       },
       signatures: {
         ...globalSettings.signatures,
+        labManagerTitle: activeLabRank,
         showSignatures,
         reserveStampSpace: stampSpace,
         showNazir,
+        showEconomist,
+        economistTitle,
         showTeacher,
         showInspector,
         signersCount
@@ -218,6 +260,7 @@ export default function PrintPreviewModal() {
     };
   }, [
     globalSettings,
+    activeLabRank,
     orientation,
     paperSize,
     margins,
@@ -241,17 +284,27 @@ export default function PrintPreviewModal() {
     copies,
     signersCount,
     showNazir,
+    showEconomist,
+    economistTitle,
     showTeacher,
     showInspector
   ]);
 
+  const effectiveCustomHtml = useMemo(() => {
+    if (!previewData) return undefined;
+    if (previewData.renderCustomHtml) {
+      return previewData.renderCustomHtml(activeEffectiveSettings, stockCardOptions);
+    }
+    return previewData.customHtml;
+  }, [previewData, activeEffectiveSettings, stockCardOptions]);
+
   const currentPrintData = useMemo(() => {
     if (!previewData) return null;
-    if (viewMode === 'structured') {
+    if (viewMode === 'structured' && !previewData.stockCardKind) {
       return { ...previewData, customHtml: undefined };
     }
-    return previewData;
-  }, [previewData, viewMode]);
+    return { ...previewData, customHtml: effectiveCustomHtml };
+  }, [previewData, viewMode, effectiveCustomHtml]);
 
   const handlePrint = async () => {
     if (!currentPrintData) return;
@@ -290,6 +343,9 @@ export default function PrintPreviewModal() {
         summaryCards: previewData.summaryCards || [],
         showSignatures,
         showNazir,
+        showEconomist,
+        economistTitle,
+        labManagerTitle: activeLabRank,
         notes: previewData.notes,
         save: true
       });
@@ -333,6 +389,9 @@ export default function PrintPreviewModal() {
         summaryCards: previewData.summaryCards || [],
         showSignatures,
         showNazir,
+        showEconomist,
+        economistTitle,
+        labManagerTitle: activeLabRank,
         notes: previewData.notes,
         save: false
       });
@@ -392,8 +451,15 @@ export default function PrintPreviewModal() {
     setLocalShowSignatures(null);
     setLocalHeaderStyle(null);
     setLocalTableStriped(null);
+    const hasCardPreview = Boolean(
+      previewData?.stockCardKind ||
+      previewData?.customHtml?.includes('pcard') ||
+      previewData?.customHtml?.includes('ph-container')
+    );
     setLocalHighContrast(null);
-    setLocalStampSpace(null);
+    setLocalStampSpace(
+      hasCardPreview ? (previewData?.defaultStockCardOptions?.showStampBox ?? true) : null
+    );
     setLocalWatermark(null);
     setLocalCustomWatermark('');
     setLocalGutterMm(null);
@@ -405,9 +471,16 @@ export default function PrintPreviewModal() {
     setLocalCopies(1);
     setLocalSignersCount(null);
     setLocalShowNazir(null);
+    setLocalShowEconomist(null);
+    setLocalEconomistTitle(null);
     setLocalShowTeacher(null);
     setLocalShowInspector(null);
     setLocalFontFamily(null);
+    setStockCardOptions({
+      ...DEFAULT_STOCK_CARD_PRINT_OPTIONS,
+      ...(previewData?.defaultStockCardOptions || {})
+    });
+    setPreviewPageSide('front');
     setZoom(100);
   };
 
@@ -434,8 +507,8 @@ export default function PrintPreviewModal() {
 
   // Extract and safely scope custom embedded CSS rules from customHtml
   const extractedCustomStyles = useMemo(() => {
-    if (!previewData?.customHtml) return '';
-    const styleMatches = previewData.customHtml.match(/<style[^>]*>([\s\S]*?)<\/style>/gi);
+    if (!effectiveCustomHtml) return '';
+    const styleMatches = effectiveCustomHtml.match(/<style[^>]*>([\s\S]*?)<\/style>/gi);
     if (!styleMatches) return '';
     const rawCss = styleMatches
       .map(tag => tag.replace(/<\/?style[^>]*>/gi, ''))
@@ -445,12 +518,12 @@ export default function PrintPreviewModal() {
       stripMediaPrint: true,
       stripPageAndImport: true
     });
-  }, [previewData?.customHtml]);
+  }, [effectiveCustomHtml]);
 
   // Sanitize custom HTML using useMemo unconditionally before any early returns
   const sanitizedCustomHtml = useMemo(() => {
-    if (!previewData?.customHtml) return '';
-    let content = previewData.customHtml;
+    if (!effectiveCustomHtml) return '';
+    let content = effectiveCustomHtml;
     const bodyMatch = content.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
     if (bodyMatch) {
       content = bodyMatch[1];
@@ -461,12 +534,13 @@ export default function PrintPreviewModal() {
       ADD_ATTR: [
         'target', 'style', 'class', 'align', 'valign', 'border', 
         'cellpadding', 'cellspacing', 'dir', 'width', 'height',
-        'colspan', 'rowspan', 'scope', 'id', 'name', 'nowrap'
+        'colspan', 'rowspan', 'scope', 'id', 'name', 'nowrap',
+        'viewBox', 'd', 'fill', 'shape-rendering', 'xmlns', 'role', 'aria-hidden'
       ],
       FORBID_TAGS: ['script', 'iframe', 'object', 'embed'],
       FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'onblur', 'formaction']
     });
-  }, [previewData?.customHtml]);
+  }, [effectiveCustomHtml]);
 
   // Guard clause ONLY after ALL React Hooks have executed unconditionally
   if (!isPreviewOpen || !previewData) {
@@ -493,13 +567,16 @@ export default function PrintPreviewModal() {
     ? (orientation === 'landscape' ? '215.9mm' : '279.4mm')
     : (orientation === 'landscape' ? '210mm' : '297mm');
 
-  const hasBothViews = Boolean(previewData.customHtml && (previewData.headers?.length || previewData.cards?.length || previewData.stickers?.length));
-  const shouldRenderCustom = previewData.customHtml && (viewMode === 'custom' || (!previewData.headers?.length && !previewData.cards?.length && !previewData.stickers?.length));
+  const hasBothViews = Boolean(!previewData.stockCardKind && effectiveCustomHtml && (previewData.headers?.length || previewData.cards?.length || previewData.stickers?.length));
+  const shouldRenderCustom = Boolean(effectiveCustomHtml && (viewMode === 'custom' || previewData.stockCardKind || (!previewData.headers?.length && !previewData.cards?.length && !previewData.stickers?.length)));
   const isStandaloneCardsPreview = Boolean(
     shouldRenderCustom &&
     sanitizedCustomHtml &&
     (sanitizedCustomHtml.includes('pcard') || sanitizedCustomHtml.includes('ph-container'))
   );
+  const isStockCardMode = Boolean(previewData.stockCardKind || isStandaloneCardsPreview);
+  const isGlasswareCard = previewData.stockCardKind === 'glassware';
+  const hasDynamicCardRenderer = Boolean(previewData.renderCustomHtml);
 
   // Scale multiplier for font size
   const fontMultiplier = scale === 'small' ? 0.88 : scale === 'large' ? 1.15 : 1;
@@ -535,22 +612,22 @@ export default function PrintPreviewModal() {
           dir="rtl"
         >
           {/* Top Primary Control Toolbar */}
-          <header className="px-5 py-3 bg-surface-container flex flex-wrap items-center justify-between gap-3 border-b border-outline-variant/20 flex-shrink-0">
+          <header className="px-3 sm:px-5 py-3 bg-surface-container flex flex-wrap items-center justify-between gap-2 sm:gap-3 border-b border-outline-variant/20 flex-shrink-0">
             {/* Document Title & Badge Zone */}
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-primary/10 flex items-center justify-center text-primary flex-shrink-0">
-                <Printer size={22} />
+            <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1 sm:flex-initial">
+              <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-primary/10 flex items-center justify-center text-primary flex-shrink-0">
+                <Printer size={20} />
               </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <h3 className="text-base sm:text-lg font-black text-primary truncate max-w-xs sm:max-w-md">
+              <div className="min-w-0 flex-1 sm:flex-initial">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-sm sm:text-lg font-black text-primary truncate max-w-[210px] sm:max-w-md">
                     {previewData.title}
                   </h3>
-                  <span className="text-[11px] font-bold text-secondary bg-surface px-2 py-0.5 rounded-md border border-outline-variant/30 uppercase">
+                  <span className="text-[10px] sm:text-[11px] font-bold text-secondary bg-surface px-2 py-0.5 rounded-md border border-outline-variant/30 uppercase shrink-0">
                     {paperSize} · {orientation === 'landscape' ? 'أفقي' : 'عمودي'} {copies > 1 ? `· ${copies} نسخ` : ''}
                   </span>
                 </div>
-                <p className="text-xs text-secondary/80 hidden sm:block">
+                <p className="text-xs text-secondary/80 hidden sm:block truncate">
                   {previewData.subtitle || 'معاينة مباشرة وضبط مسبق قبل الإرسال للطابعة'}
                 </p>
               </div>
@@ -668,7 +745,7 @@ export default function PrintPreviewModal() {
               <button
                 onClick={handleExportWord}
                 className="px-3.5 py-2.5 bg-blue-500/10 hover:bg-blue-500/20 text-blue-700 dark:text-blue-300 border border-blue-500/30 rounded-xl font-bold transition-all flex items-center gap-1.5 text-xs sm:text-sm shadow-sm"
-                title="تنزيل كملف Word مخصص للتعديل (.doc)"
+                title="تنزيل كملف Word مخصص للتعديل (.docx)"
               >
                 <FileDown size={17} />
                 <span className="hidden md:inline">Word</span>
@@ -711,11 +788,11 @@ export default function PrintPreviewModal() {
           </header>
 
           {/* Main Content: Document Canvas + Side-by-side Collapsible Settings Sidebar */}
-          <div className="flex-1 flex overflow-hidden">
+          <div className="flex-1 flex overflow-hidden relative">
             {/* Document Interactive Preview Canvas */}
             <div 
               ref={printContainerRef}
-              className="flex-1 bg-slate-200/70 dark:bg-slate-950 p-4 sm:p-8 overflow-auto flex justify-center items-start"
+              className="flex-1 bg-slate-200/70 dark:bg-slate-950 p-3 sm:p-8 overflow-auto flex justify-center items-start"
             >
               <div
                 style={{
@@ -751,13 +828,53 @@ export default function PrintPreviewModal() {
                   </div>
                 )}
 
+                {/* Duplex Punching Side Switcher (when gutter > 0 on multi-page sheets/registries) */}
+                {gutterMm > 0 && !isStandaloneCardsPreview && (
+                  <div className="mb-3 bg-surface px-3 py-1.5 rounded-2xl shadow-sm border border-outline-variant/30 flex items-center gap-2 text-xs">
+                    <span className="font-bold text-secondary">معاينة هامش التثقيب ({gutterMm}mm):</span>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewPageSide('front')}
+                      className={`px-3 py-1 rounded-xl font-bold transition-all ${
+                        previewPageSide === 'front'
+                          ? 'bg-primary text-white shadow-sm'
+                          : 'text-secondary hover:text-primary hover:bg-surface-container'
+                      }`}
+                    >
+                      وجه الصفحة (يمين)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewPageSide('back')}
+                      className={`px-3 py-1 rounded-xl font-bold transition-all ${
+                        previewPageSide === 'back'
+                          ? 'bg-primary text-white shadow-sm'
+                          : 'text-secondary hover:text-primary hover:bg-surface-container'
+                      }`}
+                    >
+                      الصفحة الخلفية (يسار)
+                    </button>
+                  </div>
+                )}
+
                 {/* Simulated Paper Sheet */}
                 <div
+                  data-testid="print-preview-paper-sheet"
+                  data-gutter-side={gutterMm > 0 && !isStandaloneCardsPreview ? (previewPageSide === 'back' ? 'left' : 'right') : 'none'}
                   style={{
                     width: sheetWidth,
                     minHeight: isStandaloneCardsPreview ? 'auto' : sheetMinHeight,
                     padding: isStandaloneCardsPreview ? 0 : marginPx,
-                    paddingRight: isStandaloneCardsPreview ? 0 : (gutterMm > 0 ? `calc(${marginPx} + ${gutterMm}mm)` : marginPx),
+                    paddingRight: isStandaloneCardsPreview
+                      ? 0
+                      : gutterMm > 0 && previewPageSide === 'front'
+                        ? `calc(${marginPx} + ${gutterMm}mm)`
+                        : marginPx,
+                    paddingLeft: isStandaloneCardsPreview
+                      ? 0
+                      : gutterMm > 0 && previewPageSide === 'back'
+                        ? `calc(${marginPx} + ${gutterMm}mm)`
+                        : marginPx,
                     fontSize: `${11 * fontMultiplier}pt`,
                     lineHeight: lineHeight === 'compact' ? '1.3' : lineHeight === 'relaxed' ? '1.7' : '1.5',
                     fontFamily: fontFamily === 'ManaraDocs' ? "'ManaraDocs', 'ManaraDocsAmatti', 'Cairo', 'Amiri', sans-serif" : `${fontFamily || 'Cairo'}, sans-serif`,
@@ -774,12 +891,15 @@ export default function PrintPreviewModal() {
                       }`
                   }
                 >
-                  {/* Binding Gutter Visual Guide if enabled */}
-                  {gutterMm > 0 && (
+                  {/* Binding Gutter Visual Guide if enabled (non-card documents; cards apply gutter internally) */}
+                  {gutterMm > 0 && !isStandaloneCardsPreview && (
                     <div 
+                      data-testid="preview-gutter-guide"
                       style={{ width: `${gutterMm}mm` }}
-                      className="absolute top-0 right-0 bottom-0 border-l border-dashed border-red-300 bg-red-50/20 pointer-events-none flex flex-col justify-around items-center"
-                      title={`هامش التثقيب والتجليد: ${gutterMm}mm`}
+                      className={`absolute top-0 bottom-0 border-dashed border-red-300 bg-red-50/20 pointer-events-none flex flex-col justify-around items-center ${
+                        previewPageSide === 'back' ? 'left-0 border-r' : 'right-0 border-l'
+                      }`}
+                      title={`هامش التثقيب (${previewPageSide === 'back' ? 'الصفحة الخلفية — اليسار' : 'وجه الصفحة — اليمين'}): ${gutterMm}mm`}
                     >
                       <div className="w-2.5 h-2.5 rounded-full border border-red-400 bg-white opacity-40"></div>
                       <div className="w-2.5 h-2.5 rounded-full border border-red-400 bg-white opacity-40"></div>
@@ -787,8 +907,8 @@ export default function PrintPreviewModal() {
                     </div>
                   )}
 
-                  {/* Watermark Overlay in Preview Canvas */}
-                  {watermarkText && (
+                  {/* Watermark Overlay in Preview Canvas (when cards do not embed per-card watermarks) */}
+                  {watermarkText && !sanitizedCustomHtml.includes('pcard-watermark') && (
                     <div 
                       className="absolute inset-0 flex items-center justify-center pointer-events-none select-none z-10 overflow-hidden"
                     >
@@ -1000,6 +1120,11 @@ export default function PrintPreviewModal() {
                             display: none !important;
                           }
                         ` : ''}
+                        ${!showEconomist ? `
+                          .custom-rendered-sheet .signatures-grid .sig-box-economist {
+                            display: none !important;
+                          }
+                        ` : ''}
                         ${signersCount === 1 ? `
                           .custom-rendered-sheet .signatures-grid .sig-box:nth-child(2),
                           .custom-rendered-sheet .signatures-grid .sig-box:nth-child(3),
@@ -1058,13 +1183,33 @@ export default function PrintPreviewModal() {
                         /* Embedded custom styles from template (scoped cleanly inside .custom-rendered-sheet) */
                         ${extractedCustomStyles}
 
+                        /* Fallback reactive overrides for non-renderer .pcard templates (e.g. glassware stock cards) */
+                        ${isStandaloneCardsPreview && !hasDynamicCardRenderer ? `
+                          .custom-rendered-sheet .pcard {
+                            width: ${sheetWidth} !important;
+                            min-height: ${sheetMinHeight} !important;
+                            font-family: ${fontFamily === 'ManaraDocs' ? "'ManaraDocs', 'ManaraDocsAmatti', 'Cairo', 'Amiri', sans-serif" : `'${fontFamily || 'Cairo'}', 'Cairo', 'Amiri', sans-serif`} !important;
+                            ${borderStyle === 'double_official' ? 'border: 3.5px double #1e2819 !important;' : (highContrast || borderStyle === 'high_contrast' || isBw) ? 'border: 2px solid #000000 !important;' : ''}
+                          }
+                          ${!showHeader ? '.custom-rendered-sheet .pcard .ph-container { display: none !important; }' : ''}
+                          ${!stampSpace ? '.custom-rendered-sheet .pcard .header-stamp { display: none !important; }' : ''}
+                          ${!showSignatures ? '.custom-rendered-sheet .pcard .signatures-strip { display: none !important; }' : ''}
+                          ${tableStriped ? `.custom-rendered-sheet .pcard .ic-tbl tbody tr:not(.initial-stock):not(.carry-over):nth-child(even) td { background-color: ${isBw ? '#ffffff' : isGrayscale ? '#f5f5f5' : '#f8fafc'} !important; }` : ''}
+                        ` : ''}
+
                         /* Host sheet container isolation & normalization */
                         .custom-rendered-sheet {
                           background: transparent !important;
                           padding: 0 !important;
                           margin: 0 !important;
-                          ${isBw ? 'filter: grayscale(100%) contrast(150%);' : isGrayscale ? 'filter: grayscale(100%);' : ''}
+                          ${isBw && !hasDynamicCardRenderer ? 'filter: grayscale(100%) contrast(150%);' : isBw && hasDynamicCardRenderer ? '' : isGrayscale ? 'filter: grayscale(100%);' : ''}
                         }
+                        ${isBw && hasDynamicCardRenderer ? `
+                          .custom-rendered-sheet .ic-ghs-panel img,
+                          .custom-rendered-sheet .ghs-detail-item img {
+                            filter: grayscale(100%) contrast(130%);
+                          }
+                        ` : ''}
                         .custom-rendered-sheet .paper-wrapper,
                         .custom-rendered-sheet .sheet {
                           width: 100% !important;
@@ -1130,7 +1275,7 @@ export default function PrintPreviewModal() {
                             <div className="text-left" dir="rtl">
                               <div><strong>السنة الدراسية:</strong> {inst.academicYear}</div>
                               {inst.showDate && <div><strong>تاريخ الإصدار:</strong> {currentDateFormatted}</div>}
-                              <div><strong>المسؤول:</strong> {sig.labManagerTitle}</div>
+                              <div><strong>المسؤول:</strong> {activeLabRank}</div>
                             </div>
                           </div>
                         </div>
@@ -1243,8 +1388,8 @@ export default function PrintPreviewModal() {
                           {sig.showLabManager && (
                             <div className="flex-1 border border-dashed border-neutral-300 rounded p-2 bg-neutral-50 flex flex-col justify-between min-h-[85px]">
                               <div>
-                                <div className="text-[11px] font-bold text-neutral-800">{sig.labManagerTitle}</div>
-                                <div className="text-[9px] text-neutral-500">(التوقيع والختم)</div>
+                                <div className="text-[11px] font-bold text-neutral-800">{activeLabRank}</div>
+                                <div className="text-[9px] text-neutral-500">(الختم والإمضاء)</div>
                               </div>
                               {stampSpace && (
                                 <div className="w-12 h-12 rounded-full border border-dotted border-neutral-300 mx-auto my-1 flex items-center justify-center text-[8px] text-neutral-400">
@@ -1258,7 +1403,21 @@ export default function PrintPreviewModal() {
                             <div className="flex-1 border border-dashed border-neutral-300 rounded p-2 bg-neutral-50 flex flex-col justify-between min-h-[85px]">
                               <div>
                                 <div className="text-[11px] font-bold text-neutral-800">{(sig.nazirTitle || 'الناظر').replace(/ناظر\s*الدروس/g, 'الناظر')}</div>
-                                <div className="text-[9px] text-neutral-500">(التوقيع والختم)</div>
+                                <div className="text-[9px] text-neutral-500">(الختم والإمضاء)</div>
+                              </div>
+                              {stampSpace && (
+                                <div className="w-12 h-12 rounded-full border border-dotted border-neutral-300 mx-auto my-1 flex items-center justify-center text-[8px] text-neutral-400">
+                                  موضع الختم
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {showEconomist && (
+                            <div className="flex-1 border border-dashed border-neutral-300 rounded p-2 bg-neutral-50 flex flex-col justify-between min-h-[85px]">
+                              <div>
+                                <div className="text-[11px] font-bold text-neutral-800">{economistTitle.trim() || 'المقتصد / المسير المالي'}</div>
+                                <div className="text-[9px] text-neutral-500">(الختم والإمضاء)</div>
                               </div>
                               {stampSpace && (
                                 <div className="w-12 h-12 rounded-full border border-dotted border-neutral-300 mx-auto my-1 flex items-center justify-center text-[8px] text-neutral-400">
@@ -1272,7 +1431,7 @@ export default function PrintPreviewModal() {
                             <div className="flex-1 border border-dashed border-neutral-300 rounded p-2 bg-neutral-50 flex flex-col justify-between min-h-[85px]">
                               <div>
                                 <div className="text-[11px] font-bold text-neutral-800">{sig.principalTitle}</div>
-                                <div className="text-[9px] text-neutral-500">(التوقيع والختم)</div>
+                                <div className="text-[9px] text-neutral-500">(الختم والإمضاء)</div>
                               </div>
                               {stampSpace && (
                                 <div className="w-12 h-12 rounded-full border border-dotted border-neutral-300 mx-auto my-1 flex items-center justify-center text-[8px] text-neutral-400">
@@ -1315,34 +1474,60 @@ export default function PrintPreviewModal() {
               </div>
             </div>
 
-            {/* Side-by-Side Collapsible Settings Sidebar */}
+            {/* Side-by-Side Collapsible Settings Sidebar (Full-width overlay drawer on mobile) */}
             <AnimatePresence>
               {showSettingsDrawer && (
                 <motion.aside
-                  initial={{ width: 0, opacity: 0 }}
-                  animate={{ width: 360, opacity: 1 }}
-                  exit={{ width: 0, opacity: 0 }}
+                  initial={isMobileViewport ? { width: '100%', opacity: 0, y: 16 } : { width: 0, opacity: 0, y: 0 }}
+                  animate={isMobileViewport ? { width: '100%', opacity: 1, y: 0 } : { width: 360, opacity: 1, y: 0 }}
+                  exit={isMobileViewport ? { width: '100%', opacity: 0, y: 16 } : { width: 0, opacity: 0, y: 0 }}
                   transition={{ duration: 0.2 }}
-                  className="w-[360px] bg-surface border-s border-outline-variant/30 flex flex-col flex-shrink-0 overflow-hidden"
+                  className={
+                    isMobileViewport
+                      ? 'absolute inset-0 z-30 w-full bg-surface flex flex-col overflow-hidden'
+                      : 'w-[360px] bg-surface border-s border-outline-variant/30 flex flex-col flex-shrink-0 overflow-hidden'
+                  }
                 >
                   {/* Sidebar Header & Tab Navigation */}
-                  <div className="p-4 border-b border-outline-variant/20 bg-surface-container/50">
-                    <div className="flex items-center justify-between mb-3">
+                  <div className="p-3.5 sm:p-4 border-b border-outline-variant/20 bg-surface-container/50">
+                    <div className="flex items-center justify-between gap-2 mb-1.5">
                       <div className="flex items-center gap-2 font-black text-primary text-sm">
                         <Sliders size={18} />
                         <span>لوحة خيارات الطباعة</span>
                       </div>
-                      <button
-                        onClick={handleResetOverrides}
-                        className="text-xs text-secondary hover:text-primary flex items-center gap-1 hover:underline"
-                        title="استعادة الإعدادات الأصلية"
-                      >
-                        <RotateCcw size={13} />
-                        <span>استعادة</span>
-                      </button>
+                      <div className="flex items-center gap-2.5">
+                        <button
+                          onClick={handleResetOverrides}
+                          className="text-xs text-secondary hover:text-primary flex items-center gap-1 hover:underline"
+                          title="استعادة الإعدادات الأصلية"
+                        >
+                          <RotateCcw size={13} />
+                          <span>استعادة</span>
+                        </button>
+                        {isMobileViewport && (
+                          <button
+                            type="button"
+                            onClick={() => setShowSettingsDrawer(false)}
+                            className="px-2.5 py-1 rounded-lg bg-primary text-white text-[11px] font-bold flex items-center gap-1 shadow-xs"
+                          >
+                            <Eye size={13} />
+                            <span>معاينة</span>
+                          </button>
+                        )}
+                      </div>
                     </div>
+                    {isStockCardMode && (
+                      <div className="mb-2.5 text-[10px] font-bold text-primary bg-primary/10 border border-primary/20 rounded-lg px-2.5 py-1 flex items-center justify-between">
+                        <span>
+                          {isGlasswareCard
+                            ? 'مضبوطة على نموذج بطاقة مخزون الزجاجيات'
+                            : 'مضبوطة على نموذج بطاقة المخزون'}
+                        </span>
+                        <span className="font-mono text-[9px] uppercase">{paperSize}</span>
+                      </div>
+                    )}
 
-                    {/* Category Tabs: 5 comprehensive Windows categories */}
+                    {/* Category Tabs: Adapted cleanly when viewing Stock Cards */}
                     <div className="grid grid-cols-5 gap-1 p-1 bg-surface-container rounded-xl border border-outline-variant/20 text-[10px] font-bold text-center">
                       <button
                         onClick={() => setActiveSettingsTab('layout')}
@@ -1353,6 +1538,16 @@ export default function PrintPreviewModal() {
                         }`}
                       >
                         الصفحة
+                      </button>
+                      <button
+                        onClick={() => setActiveSettingsTab('header')}
+                        className={`py-1.5 rounded-lg transition-all ${
+                          activeSettingsTab === 'header'
+                            ? 'bg-primary text-white shadow-sm'
+                            : 'text-secondary hover:text-primary'
+                        }`}
+                      >
+                        {isStockCardMode ? 'المحتوى' : 'الترويسة'}
                       </button>
                       <button
                         onClick={() => setActiveSettingsTab('style')}
@@ -1375,16 +1570,6 @@ export default function PrintPreviewModal() {
                         العلامة
                       </button>
                       <button
-                        onClick={() => setActiveSettingsTab('header')}
-                        className={`py-1.5 rounded-lg transition-all ${
-                          activeSettingsTab === 'header'
-                            ? 'bg-primary text-white shadow-sm'
-                            : 'text-secondary hover:text-primary'
-                        }`}
-                      >
-                        الترويسة
-                      </button>
-                      <button
                         onClick={() => setActiveSettingsTab('signatures')}
                         className={`py-1.5 rounded-lg transition-all ${
                           activeSettingsTab === 'signatures'
@@ -1402,6 +1587,38 @@ export default function PrintPreviewModal() {
                     {/* Tab 1: Layout & Page Geometry */}
                     {activeSettingsTab === 'layout' && (
                       <div className="space-y-4">
+                        {/* Stock Card Sides (Front / Back / Both) */}
+                        {hasDynamicCardRenderer && (
+                          <div className="space-y-2 pb-3 border-b border-outline-variant/20">
+                            <label className="text-xs font-bold text-secondary flex items-center gap-1.5">
+                              <Layers size={14} />
+                              <span>أوجه البطاقة المراد طباعتها</span>
+                            </label>
+                            <div className="grid grid-cols-3 gap-1.5">
+                              {([
+                                { id: 'both', label: 'الوجه والظهر' },
+                                { id: 'front', label: 'الوجه فقط' },
+                                { id: 'back', label: 'الظهر فقط' }
+                              ] as Array<{ id: StockCardSides; label: string }>).map((sideOpt) => (
+                                <button
+                                  key={sideOpt.id}
+                                  type="button"
+                                  onClick={() =>
+                                    setStockCardOptions((prev) => ({ ...prev, sides: sideOpt.id }))
+                                  }
+                                  className={`p-2 rounded-xl border text-[11px] font-bold transition-all text-center ${
+                                    stockCardOptions.sides === sideOpt.id
+                                      ? 'bg-primary text-white border-primary shadow-sm'
+                                      : 'bg-surface-container text-secondary hover:bg-secondary-container/40 border-outline-variant/20'
+                                  }`}
+                                >
+                                  {sideOpt.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
                         {/* Orientation */}
                         <div className="space-y-2">
                           <label className="text-xs font-bold text-secondary flex items-center gap-1.5">
@@ -1434,12 +1651,17 @@ export default function PrintPreviewModal() {
 
                         {/* Paper Size */}
                         <div className="space-y-2">
-                          <label className="text-xs font-bold text-secondary flex items-center gap-1.5">
-                            <FileSpreadsheet size={14} />
-                            <span>حجم الورق (Paper Size)</span>
+                          <label className="text-xs font-bold text-secondary flex items-center justify-between">
+                            <span className="flex items-center gap-1.5">
+                              <FileSpreadsheet size={14} />
+                              <span>حجم الورق (Paper Size)</span>
+                            </span>
+                            {isStockCardMode && (
+                              <span className="text-[10px] text-primary font-bold">القياسي للبطاقة: A5</span>
+                            )}
                           </label>
                           <div className="grid grid-cols-4 gap-1.5">
-                            {(['a4', 'a3', 'a5', 'letter'] as PrintPaperSize[]).map((size) => (
+                            {(['a5', 'a4', 'a3', 'letter'] as PrintPaperSize[]).map((size) => (
                               <button
                                 key={size}
                                 onClick={() => setLocalPaperSize(size)}
@@ -1457,7 +1679,9 @@ export default function PrintPreviewModal() {
 
                         {/* Margins */}
                         <div className="space-y-2">
-                          <label className="text-xs font-bold text-secondary">الهوامش (Margins)</label>
+                          <label className="text-xs font-bold text-secondary">
+                            {isStockCardMode ? 'هوامش البطاقة الداخلية' : 'الهوامش (Margins)'}
+                          </label>
                           <div className="grid grid-cols-3 gap-2">
                             <button
                               onClick={() => setLocalMargins('compact')}
@@ -1467,7 +1691,7 @@ export default function PrintPreviewModal() {
                                   : 'bg-surface-container text-secondary border-outline-variant/20'
                               }`}
                             >
-                              مضغوطة (8mm)
+                              {isStockCardMode ? 'مضغوطة (4mm)' : 'مضغوطة (8mm)'}
                             </button>
                             <button
                               onClick={() => setLocalMargins('standard')}
@@ -1477,7 +1701,7 @@ export default function PrintPreviewModal() {
                                   : 'bg-surface-container text-secondary border-outline-variant/20'
                               }`}
                             >
-                              قياسية (14mm)
+                              {isStockCardMode ? 'قياسية (6mm)' : 'قياسية (14mm)'}
                             </button>
                             <button
                               onClick={() => setLocalMargins('spacious')}
@@ -1487,7 +1711,7 @@ export default function PrintPreviewModal() {
                                   : 'bg-surface-container text-secondary border-outline-variant/20'
                               }`}
                             >
-                              واسعة (20mm)
+                              {isStockCardMode ? 'واسعة (8.5mm)' : 'واسعة (20mm)'}
                             </button>
                           </div>
                         </div>
@@ -1495,7 +1719,7 @@ export default function PrintPreviewModal() {
                         {/* Binding Gutter Margin (Windows Hole-Punching) */}
                         <div className="space-y-2 pt-2 border-t border-outline-variant/20">
                           <label className="text-xs font-bold text-secondary flex items-center justify-between">
-                            <span>هامش التثقيب والتجليد (Binding Gutter)</span>
+                            <span>{isStockCardMode ? 'هامش التثقيب في السجل' : 'هامش التثقيب والتجليد (Binding Gutter)'}</span>
                             <span className="font-mono text-[11px] text-primary">{gutterMm}mm</span>
                           </label>
                           <div className="grid grid-cols-4 gap-1.5">
@@ -1513,6 +1737,39 @@ export default function PrintPreviewModal() {
                               </button>
                             ))}
                           </div>
+                          {gutterMm > 0 && (
+                            <div className="rounded-lg bg-surface-container/70 border border-outline-variant/20 p-2 space-y-1.5">
+                              <p className="text-[10px] font-bold text-secondary leading-relaxed">
+                                تلقائي في الطباعة على الوجهين: <span className="text-primary">اليمين</span> لوجه الصفحة و<span className="text-primary">اليسار</span> للصفحة الخلفية.
+                              </p>
+                              {!isStandaloneCardsPreview && (
+                                <div className="grid grid-cols-2 gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setPreviewPageSide('front')}
+                                    className={`py-1 px-2 rounded-md border text-[10px] font-bold transition-all ${
+                                      previewPageSide === 'front'
+                                        ? 'bg-primary text-white border-primary'
+                                        : 'bg-surface text-secondary border-outline-variant/20'
+                                    }`}
+                                  >
+                                    وجه الصفحة (يمين)
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setPreviewPageSide('back')}
+                                    className={`py-1 px-2 rounded-md border text-[10px] font-bold transition-all ${
+                                      previewPageSide === 'back'
+                                        ? 'bg-primary text-white border-primary'
+                                        : 'bg-surface text-secondary border-outline-variant/20'
+                                    }`}
+                                  >
+                                    الصفحة الخلفية (يسار)
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </div>
 
                         {/* Copies */}
@@ -1578,7 +1835,7 @@ export default function PrintPreviewModal() {
                         {/* Custom Scale Percentage */}
                         <div className="space-y-2 pt-2 border-t border-outline-variant/20">
                           <label className="text-xs font-bold text-secondary flex items-center justify-between">
-                            <span>نسبة ملاءمة الصفحة (Scale %)</span>
+                            <span>نسبة ملاءمة النصوص (Scale %)</span>
                             <span className="font-mono text-[11px] text-primary">{customScalePercent}%</span>
                           </label>
                           <div className="grid grid-cols-5 gap-1">
@@ -1629,6 +1886,39 @@ export default function PrintPreviewModal() {
                     {/* Tab 2: Style & Appearance */}
                     {activeSettingsTab === 'style' && (
                       <div className="space-y-4">
+                        {/* Stock Card Color Theme */}
+                        {hasDynamicCardRenderer && (
+                          <div className="space-y-2 pb-3 border-b border-outline-variant/20">
+                            <label className="text-xs font-bold text-secondary flex items-center gap-1.5">
+                              <Sparkles size={14} />
+                              <span>سمة ألوان بطاقة المخزون</span>
+                            </label>
+                            <div className="grid grid-cols-3 gap-1.5">
+                              {([
+                                { id: 'chemical_blue', label: 'أزرق مخبري', dot: 'bg-[#0f4c6e]' },
+                                { id: 'ministry_green', label: 'أخضر وزاري', dot: 'bg-[#2b3d22]' },
+                                { id: 'slate_dark', label: 'رمادي رسمي', dot: 'bg-[#334155]' }
+                              ] as Array<{ id: StockCardAccentTheme; label: string; dot: string }>).map((th) => (
+                                <button
+                                  key={th.id}
+                                  type="button"
+                                  onClick={() =>
+                                    setStockCardOptions((prev) => ({ ...prev, accentTheme: th.id }))
+                                  }
+                                  className={`p-2 rounded-xl border text-[11px] font-bold transition-all flex items-center justify-center gap-1.5 ${
+                                    stockCardOptions.accentTheme === th.id
+                                      ? 'bg-primary/10 text-primary border-primary shadow-sm'
+                                      : 'bg-surface text-secondary border-outline-variant/20 hover:bg-secondary-container/20'
+                                  }`}
+                                >
+                                  <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${th.dot}`} />
+                                  <span>{th.label}</span>
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
                         <div className="space-y-2">
                           <label className="text-xs font-bold text-secondary flex items-center gap-1.5">
                             <Palette size={14} />
@@ -1722,7 +2012,11 @@ export default function PrintPreviewModal() {
                         {/* Table Enhancements */}
                         <div className="space-y-3 pt-3 border-t border-outline-variant/20">
                           <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer">
-                            <span>تظليل الصفوف المتناوبة (Zebra Striping)</span>
+                            <span>
+                              {isStockCardMode
+                                ? 'تظليل صفوف جدول الحركة المتناوبة'
+                                : 'تظليل الصفوف المتناوبة (Zebra Striping)'}
+                            </span>
                             <input
                               type="checkbox"
                               checked={tableStriped}
@@ -1749,7 +2043,11 @@ export default function PrintPreviewModal() {
                         <div className="space-y-2">
                           <label className="text-xs font-bold text-secondary flex items-center gap-1.5">
                             <Sparkles size={14} />
-                            <span>العلامة المائية المطبوعة (Watermark)</span>
+                            <span>
+                              {isStockCardMode
+                                ? 'العلامة المائية على كل بطاقة'
+                                : 'العلامة المائية المطبوعة (Watermark)'}
+                            </span>
                           </label>
                           <div className="space-y-1.5">
                             {[
@@ -1792,176 +2090,596 @@ export default function PrintPreviewModal() {
                       </div>
                     )}
 
-                    {/* Tab 4: Institutional Header & Footer */}
+                    {/* Tab 4: Card Content (for Stock Cards) OR Header & Footer (for Standard Reports) */}
                     {activeSettingsTab === 'header' && (
                       <div className="space-y-3">
-                        <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer pb-2 border-b border-outline-variant/20">
-                          <span>إظهار الترويسة الرسمية</span>
-                          <input
-                            type="checkbox"
-                            checked={showHeader}
-                            onChange={(e) => setLocalShowHeader(e.target.checked)}
-                            className="rounded text-primary focus:ring-primary w-4 h-4"
-                          />
-                        </label>
-
-                        {showHeader && (
-                          <div className="space-y-3 pt-1">
-                            <label className="text-xs font-bold text-secondary">طراز الترويسة الرسمية</label>
-                            <div className="grid grid-cols-2 gap-2">
-                              {[
-                                { id: 'official', label: 'رسمي كامل' },
-                                { id: 'compact', label: 'مدمج اقتصادي' },
-                                { id: 'modern', label: 'حديث' },
-                                { id: 'minimal', label: 'مبسط' }
-                              ].map((st) => (
-                                <button
-                                  key={st.id}
-                                  onClick={() => setLocalHeaderStyle(st.id as PrintHeaderStyle)}
-                                  className={`p-2 rounded-xl border text-xs font-bold text-center ${
-                                    headerStyle === st.id
-                                      ? 'bg-primary text-white border-primary shadow-sm'
-                                      : 'bg-surface text-secondary border-outline-variant/20'
-                                  }`}
-                                >
-                                  {st.label}
-                                </button>
-                              ))}
+                        {isStockCardMode ? (
+                          <>
+                            <div className="text-[11px] font-bold text-primary flex items-center gap-1.5 pb-1">
+                              <Heading size={14} />
+                              <span>عناصر ومحتوى نموذج بطاقة المخزون</span>
                             </div>
-                          </div>
-                        )}
 
-                        <div className="space-y-2.5 pt-3 border-t border-outline-variant/20">
-                          <label className="text-xs font-bold text-secondary block mb-1">عناصر التذييل وأسفل الصفحة</label>
-                          <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer">
-                            <span>ترقيم الصفحات (صفحة 1 من 1)</span>
-                            <input
-                              type="checkbox"
-                              checked={showPageNumbers}
-                              onChange={(e) => setLocalShowPageNumbers(e.target.checked)}
-                              className="rounded text-primary focus:ring-primary w-4 h-4"
-                            />
-                          </label>
-                          <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer">
-                            <span>طابع تاريخ ووقت الطباعة</span>
-                            <input
-                              type="checkbox"
-                              checked={showPrintDateTime}
-                              onChange={(e) => setLocalShowPrintDateTime(e.target.checked)}
-                              className="rounded text-primary focus:ring-primary w-4 h-4"
-                            />
-                          </label>
-                        </div>
+                            <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer pb-2 border-b border-outline-variant/20">
+                              <div>
+                                <span className="block text-primary">الترويسة الإدارية الرسمية</span>
+                                <span className="text-[10px] font-normal text-secondary/80">المديرية، المؤسسة، المخبر، رقم البطاقة</span>
+                              </div>
+                              <input
+                                type="checkbox"
+                                checked={showHeader && stockCardOptions.showHeader}
+                                onChange={(e) => {
+                                  const val = e.target.checked;
+                                  setLocalShowHeader(val);
+                                  setStockCardOptions((prev) => ({ ...prev, showHeader: val }));
+                                }}
+                                className="rounded text-primary focus:ring-primary w-4 h-4"
+                              />
+                            </label>
+
+                            {showHeader && stockCardOptions.showHeader && (
+                              <div className="space-y-2 pb-2 border-b border-outline-variant/20">
+                                <label className="text-[11px] font-bold text-secondary">نمط ترويسة البطاقة</label>
+                                <div className="grid grid-cols-3 gap-1.5">
+                                  {[
+                                    { id: 'official', label: 'رسمي كامل' },
+                                    { id: 'compact', label: 'مدمج' },
+                                    { id: 'modern', label: 'أبيض نظيف' }
+                                  ].map((st) => (
+                                    <button
+                                      key={st.id}
+                                      type="button"
+                                      onClick={() => setLocalHeaderStyle(st.id as PrintHeaderStyle)}
+                                      className={`p-2 rounded-xl border text-[11px] font-bold text-center ${
+                                        headerStyle === st.id
+                                          ? 'bg-primary text-white border-primary shadow-sm'
+                                          : 'bg-surface text-secondary border-outline-variant/20'
+                                      }`}
+                                    >
+                                      {st.label}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer p-2 rounded-xl bg-surface-container/30 border border-outline-variant/15">
+                              <span>إطار ختم المؤسسة في الترويسة</span>
+                              <input
+                                type="checkbox"
+                                checked={stockCardOptions.showStampBox && stampSpace}
+                                onChange={(e) => {
+                                  const val = e.target.checked;
+                                  setLocalStampSpace(val);
+                                  setStockCardOptions((prev) => ({ ...prev, showStampBox: val }));
+                                }}
+                                className="rounded text-primary focus:ring-primary w-4 h-4"
+                              />
+                            </label>
+
+                            {hasDynamicCardRenderer && (
+                              <div className="space-y-2 pt-1">
+                                <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer p-2 rounded-xl hover:bg-surface-container/40 border border-outline-variant/20">
+                                  <div>
+                                    <span className="block text-primary">شعار المؤسسة (Logo)</span>
+                                    <span className="text-[10px] font-normal text-secondary/80">يعرض شعار المؤسسة في الترويسة</span>
+                                  </div>
+                                  <input
+                                    type="checkbox"
+                                    checked={stockCardOptions.showLogo !== false}
+                                    onChange={(e) =>
+                                      setStockCardOptions((prev) => ({ ...prev, showLogo: e.target.checked }))
+                                    }
+                                    className="rounded text-primary focus:ring-primary w-4 h-4"
+                                  />
+                                </label>
+
+                                <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer p-2 rounded-xl hover:bg-surface-container/40 border border-outline-variant/20">
+                                  <div>
+                                    <span className="block text-primary">رمز الاستجابة السريعة (QR Code)</span>
+                                    <span className="text-[10px] font-normal text-secondary/80">رمز QR لبيانات البطاقة والمرجع السريع</span>
+                                  </div>
+                                  <input
+                                    type="checkbox"
+                                    checked={stockCardOptions.showQrCode !== false}
+                                    onChange={(e) =>
+                                      setStockCardOptions((prev) => ({ ...prev, showQrCode: e.target.checked }))
+                                    }
+                                    className="rounded text-primary focus:ring-primary w-4 h-4"
+                                  />
+                                </label>
+                                {isGlasswareCard ? (
+                                  <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer p-2 rounded-xl hover:bg-surface-container/40 border border-outline-variant/20">
+                                    <div>
+                                      <span className="block text-primary">صورة النموذج المخبري المصغّرة</span>
+                                      <span className="text-[10px] font-normal text-secondary/80">تظهر أعلى يسار وجه البطاقة</span>
+                                    </div>
+                                    <input
+                                      type="checkbox"
+                                      checked={stockCardOptions.showCatalogImage !== false}
+                                      onChange={(e) =>
+                                        setStockCardOptions((prev) => ({
+                                          ...prev,
+                                          showCatalogImage: e.target.checked,
+                                        }))
+                                      }
+                                      className="rounded text-primary focus:ring-primary w-4 h-4"
+                                    />
+                                  </label>
+                                ) : (
+                                  <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer p-2 rounded-xl hover:bg-surface-container/40 border border-outline-variant/20">
+                                    <div>
+                                      <span className="block text-primary">رموز الخطر الكيميائي (GHS)</span>
+                                      <span className="text-[10px] font-normal text-secondary/80">اللوحة المصغّرة بالوجه والتفصيلية بالظهر</span>
+                                    </div>
+                                    <input
+                                      type="checkbox"
+                                      checked={stockCardOptions.showGhs}
+                                      onChange={(e) =>
+                                        setStockCardOptions((prev) => ({ ...prev, showGhs: e.target.checked }))
+                                      }
+                                      className="rounded text-primary focus:ring-primary w-4 h-4"
+                                    />
+                                  </label>
+                                )}
+
+                                <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer p-2 rounded-xl hover:bg-surface-container/40 border border-outline-variant/20">
+                                  <div>
+                                    <span className="block text-primary">
+                                      {isGlasswareCard
+                                        ? 'شريط الوحدة والمواصفات والرصيد'
+                                        : 'شريط الخطورة والتخزين والرصيد'}
+                                    </span>
+                                    <span className="text-[10px] font-normal text-secondary/80">
+                                      {isGlasswareCard
+                                        ? 'وحدة القياس ومواصفات الدقة والرصيد أعلى الجدول'
+                                        : 'ملخص الأمان ودرجة التخزين والرصيد أعلى الجدول'}
+                                    </span>
+                                  </div>
+                                  <input
+                                    type="checkbox"
+                                    checked={stockCardOptions.showSafetyStrip}
+                                    onChange={(e) =>
+                                      setStockCardOptions((prev) => ({ ...prev, showSafetyStrip: e.target.checked }))
+                                    }
+                                    className="rounded text-primary focus:ring-primary w-4 h-4"
+                                  />
+                                </label>
+
+                                <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer p-2 rounded-xl hover:bg-surface-container/40 border border-outline-variant/20">
+                                  <div>
+                                    <span className="block text-primary">تعبئة الرصيد الافتتاحي المسجّل</span>
+                                    <span className="text-[10px] font-normal text-secondary/80">تعطيله يطبع جدول حركة فارغ للكتابة اليدوية</span>
+                                  </div>
+                                  <input
+                                    type="checkbox"
+                                    checked={stockCardOptions.showInitialStockRow}
+                                    onChange={(e) =>
+                                      setStockCardOptions((prev) => ({ ...prev, showInitialStockRow: e.target.checked }))
+                                    }
+                                    className="rounded text-primary focus:ring-primary w-4 h-4"
+                                  />
+                                </label>
+
+                                <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer p-2 rounded-xl hover:bg-surface-container/40 border border-outline-variant/20">
+                                  <div>
+                                    <span className="block text-primary">
+                                      {isGlasswareCard
+                                        ? 'إرشادات العناية والوقاية من الكسر'
+                                        : 'إرشادات السلامة الكيميائية (FDS)'}
+                                    </span>
+                                    <span className="text-[10px] font-normal text-secondary/80">
+                                      {isGlasswareCard
+                                        ? 'الاستعمال البيداغوجي وشروط الحفظ في ظهر البطاقة'
+                                        : 'تعليمات الحفظ والتعامل في ظهر البطاقة'}
+                                    </span>
+                                  </div>
+                                  <input
+                                    type="checkbox"
+                                    checked={stockCardOptions.showSafetyRules}
+                                    onChange={(e) =>
+                                      setStockCardOptions((prev) => ({ ...prev, showSafetyRules: e.target.checked }))
+                                    }
+                                    className="rounded text-primary focus:ring-primary w-4 h-4"
+                                  />
+                                </label>
+
+                                <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer p-2 rounded-xl hover:bg-surface-container/40 border border-outline-variant/20">
+                                  <div>
+                                    <span className="block text-primary">إطار غلق السنة المالية</span>
+                                    <span className="text-[10px] font-normal text-secondary/80">جدول الرصيد عند الغلق الخاص بمدير المؤسسة</span>
+                                  </div>
+                                  <input
+                                    type="checkbox"
+                                    checked={stockCardOptions.showFiscalClose}
+                                    onChange={(e) =>
+                                      setStockCardOptions((prev) => ({ ...prev, showFiscalClose: e.target.checked }))
+                                    }
+                                    className="rounded text-primary focus:ring-primary w-4 h-4"
+                                  />
+                                </label>
+                              </div>
+                            )}
+
+                            {hasDynamicCardRenderer && (
+                              <div className="space-y-2.5 pt-3 border-t border-outline-variant/20">
+                                <label className="text-xs font-bold text-secondary block">تذييل البطاقة السفلي</label>
+                                <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer">
+                                  <span>ترقيم البطاقات (بطاقة 1 من N)</span>
+                                  <input
+                                    type="checkbox"
+                                    checked={showPageNumbers}
+                                    onChange={(e) => setLocalShowPageNumbers(e.target.checked)}
+                                    className="rounded text-primary focus:ring-primary w-4 h-4"
+                                  />
+                                </label>
+                                <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer">
+                                  <span>طابع تاريخ ووقت الطباعة</span>
+                                  <input
+                                    type="checkbox"
+                                    checked={showPrintDateTime}
+                                    onChange={(e) => setLocalShowPrintDateTime(e.target.checked)}
+                                    className="rounded text-primary focus:ring-primary w-4 h-4"
+                                  />
+                                </label>
+                              </div>
+                            )}
+                          </>
+                        ) : (
+                          <>
+                            <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer pb-2 border-b border-outline-variant/20">
+                              <span>إظهار الترويسة الرسمية</span>
+                              <input
+                                type="checkbox"
+                                checked={showHeader}
+                                onChange={(e) => setLocalShowHeader(e.target.checked)}
+                                className="rounded text-primary focus:ring-primary w-4 h-4"
+                              />
+                            </label>
+
+                            {showHeader && (
+                              <div className="space-y-3 pt-1">
+                                <label className="text-xs font-bold text-secondary">طراز الترويسة الرسمية</label>
+                                <div className="grid grid-cols-2 gap-2">
+                                  {[
+                                    { id: 'official', label: 'رسمي كامل' },
+                                    { id: 'compact', label: 'مدمج اقتصادي' },
+                                    { id: 'modern', label: 'حديث' },
+                                    { id: 'minimal', label: 'مبسط' }
+                                  ].map((st) => (
+                                    <button
+                                      key={st.id}
+                                      onClick={() => setLocalHeaderStyle(st.id as PrintHeaderStyle)}
+                                      className={`p-2 rounded-xl border text-xs font-bold text-center ${
+                                        headerStyle === st.id
+                                          ? 'bg-primary text-white border-primary shadow-sm'
+                                          : 'bg-surface text-secondary border-outline-variant/20'
+                                      }`}
+                                    >
+                                      {st.label}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            <div className="space-y-2.5 pt-3 border-t border-outline-variant/20">
+                              <label className="text-xs font-bold text-secondary block mb-1">عناصر التذييل وأسفل الصفحة</label>
+                              <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer">
+                                <span>ترقيم الصفحات (صفحة 1 من 1)</span>
+                                <input
+                                  type="checkbox"
+                                  checked={showPageNumbers}
+                                  onChange={(e) => setLocalShowPageNumbers(e.target.checked)}
+                                  className="rounded text-primary focus:ring-primary w-4 h-4"
+                                />
+                              </label>
+                              <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer">
+                                <span>طابع تاريخ ووقت الطباعة</span>
+                                <input
+                                  type="checkbox"
+                                  checked={showPrintDateTime}
+                                  onChange={(e) => setLocalShowPrintDateTime(e.target.checked)}
+                                  className="rounded text-primary focus:ring-primary w-4 h-4"
+                                />
+                              </label>
+                            </div>
+                          </>
+                        )}
                       </div>
                     )}
 
                     {/* Tab 5: Signatures & Stamp */}
                     {activeSettingsTab === 'signatures' && (
                       <div className="space-y-3">
-                        <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer pb-2 border-b border-outline-variant/20">
-                          <span>إظهار خانات التوقيعات</span>
-                          <input
-                            type="checkbox"
-                            checked={showSignatures}
-                            onChange={(e) => setLocalShowSignatures(e.target.checked)}
-                            className="rounded text-primary focus:ring-primary w-4 h-4"
-                          />
-                        </label>
-
-                        {showSignatures && (
-                          <div className="space-y-3 pt-1">
-                            {/* Number of signers selector */}
-                            <div className="space-y-1.5">
-                              <label className="text-xs font-bold text-secondary block">عدد خانات التوقيع الرسمية</label>
-                              <div className="grid grid-cols-3 gap-1.5">
-                                {[
-                                  { count: 1, label: 'موقّع واحد', desc: 'مسير المخبر' },
-                                  { count: 2, label: 'موقّعان (2)', desc: 'المسير + المدير' },
-                                  { count: 3, label: '3 موقعين', desc: 'المسير + الناظر + المدير' }
-                                ].map((s) => (
-                                  <button
-                                    key={s.count}
-                                    type="button"
-                                    onClick={() => {
-                                      setLocalSignersCount(s.count);
-                                      if (s.count === 3) setLocalShowNazir(true);
-                                      if (s.count < 3) setLocalShowNazir(false);
-                                    }}
-                                    className={`py-2 px-1.5 rounded-xl border text-center transition-all ${
-                                      signersCount === s.count
-                                        ? 'bg-primary text-white border-primary shadow-sm'
-                                        : 'bg-surface text-secondary hover:bg-secondary-container/30 border-outline-variant/20'
-                                    }`}
-                                  >
-                                    <div className="text-xs font-bold">{s.label}</div>
-                                    <div className={`text-[9px] mt-0.5 ${signersCount === s.count ? 'text-white/80' : 'text-neutral-500'}`}>
-                                      {s.desc}
-                                    </div>
-                                  </button>
-                                ))}
-                              </div>
-                            </div>
-
-                            <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer p-2 rounded-xl bg-surface-container/30 border border-outline-variant/10">
-                              <span>تخصيص موضع ختم المؤسسة الدائري</span>
+                        {isStockCardMode ? (
+                          <>
+                            <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer pb-2 border-b border-outline-variant/20">
+                              <span>إظهار خانات التوقيع على ظهر البطاقة</span>
                               <input
                                 type="checkbox"
-                                checked={stampSpace}
-                                onChange={(e) => setLocalStampSpace(e.target.checked)}
+                                checked={showSignatures && stockCardOptions.signersMode !== 'none'}
+                                onChange={(e) => {
+                                  const val = e.target.checked;
+                                  setLocalShowSignatures(val);
+                                  setStockCardOptions((prev) => ({
+                                    ...prev,
+                                    signersMode: val
+                                      ? prev.signersMode === 'none'
+                                        ? 'both'
+                                        : prev.signersMode
+                                      : 'none'
+                                  }));
+                                }}
                                 className="rounded text-primary focus:ring-primary w-4 h-4"
                               />
                             </label>
 
-                            <div className="space-y-2 pt-2 border-t border-outline-variant/20">
-                              <label className="text-xs font-bold text-secondary block">تفعيل وتخصيص الموقعين</label>
+                            {showSignatures && stockCardOptions.signersMode !== 'none' && (
+                              <div className="space-y-3 pt-1">
+                                {hasDynamicCardRenderer && (
+                                  <div className="space-y-1.5">
+                                    <label className="text-xs font-bold text-secondary block">
+                                      خانات التأشيرة المعتمدة في البطاقة
+                                    </label>
+                                    <div className="grid grid-cols-1 gap-1.5">
+                                      {([
+                                        {
+                                          id: 'both',
+                                          label: `${activeLabRank} + مدير المؤسسة`,
+                                          desc: 'التخطيط الثنائي الرسمي في أسفل ظهر البطاقة'
+                                        },
+                                        {
+                                          id: 'officer_only',
+                                          label: `${activeLabRank} فقط`,
+                                          desc: 'خانة واحدة خاصة بالرتبة المسيرة للمخبر'
+                                        },
+                                        {
+                                          id: 'director_only',
+                                          label: 'مدير المؤسسة فقط',
+                                          desc: 'خانة مصادقة مدير المؤسسة فقط'
+                                        }
+                                      ] as Array<{ id: StockCardSignersMode; label: string; desc: string }>).map((s) => (
+                                        <button
+                                          key={s.id}
+                                          type="button"
+                                          onClick={() => {
+                                            setLocalShowSignatures(true);
+                                            setStockCardOptions((prev) => ({ ...prev, signersMode: s.id }));
+                                          }}
+                                          className={`p-2.5 rounded-xl border text-right transition-all ${
+                                            stockCardOptions.signersMode === s.id
+                                              ? 'bg-primary text-white border-primary shadow-sm'
+                                              : 'bg-surface text-secondary hover:bg-secondary-container/30 border-outline-variant/20'
+                                          }`}
+                                        >
+                                          <div className="text-xs font-bold">{s.label}</div>
+                                          <div
+                                            className={`text-[10px] mt-0.5 ${
+                                              stockCardOptions.signersMode === s.id
+                                                ? 'text-white/80'
+                                                : 'text-neutral-500'
+                                            }`}
+                                          >
+                                            {s.desc}
+                                          </div>
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </div>
+                                )}
 
-                              {/* Nazir signature and stamp */}
-                              <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer p-2.5 rounded-xl hover:bg-surface-container/50 border border-outline-variant/20 transition-colors">
-                                <div>
-                                  <span className="block font-bold text-primary">الناظر (التوقيع والختم)</span>
-                                  <span className="text-[10px] text-secondary font-normal">إدراج خانة تأشيرة وختم السيد الناظر في التقرير</span>
-                                </div>
-                                <input
-                                  type="checkbox"
-                                  checked={showNazir}
-                                  onChange={(e) => {
-                                    const val = e.target.checked;
-                                    setLocalShowNazir(val);
-                                    setLocalSignersCount(val ? 3 : 2);
-                                  }}
-                                  className="rounded text-primary focus:ring-primary w-4 h-4"
-                                />
-                              </label>
+                                <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer p-2.5 rounded-xl bg-surface-container/30 border border-outline-variant/15">
+                                  <div>
+                                    <span className="block font-bold text-primary">إظهار موضع الختم والبارز</span>
+                                    <span className="text-[10px] text-secondary font-normal">
+                                      إطار ختم المؤسسة بالترويسة وعبارة (الختم والإمضاء)
+                                    </span>
+                                  </div>
+                                  <input
+                                    type="checkbox"
+                                    checked={stampSpace && stockCardOptions.showStampBox}
+                                    onChange={(e) => {
+                                      const val = e.target.checked;
+                                      setLocalStampSpace(val);
+                                      setStockCardOptions((prev) => ({ ...prev, showStampBox: val }));
+                                    }}
+                                    className="rounded text-primary focus:ring-primary w-4 h-4"
+                                  />
+                                </label>
 
-                              {/* Teacher signature */}
-                              <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer p-2.5 rounded-xl hover:bg-surface-container/50 border border-outline-variant/20 transition-colors">
-                                <div>
-                                  <span className="block font-bold text-primary">توقيع أستاذ(ة) المادة</span>
-                                  <span className="text-[10px] text-secondary font-normal">إدراج خانة توقيع أستاذ المادة المشرف على الحصة</span>
-                                </div>
-                                <input
-                                  type="checkbox"
-                                  checked={showTeacher}
-                                  onChange={(e) => setLocalShowTeacher(e.target.checked)}
-                                  className="rounded text-primary focus:ring-primary w-4 h-4"
-                                />
-                              </label>
+                                {hasDynamicCardRenderer && (
+                                  <>
+                                    <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer p-2.5 rounded-xl hover:bg-surface-container/50 border border-outline-variant/20 transition-colors">
+                                      <div>
+                                        <span className="block font-bold text-primary">إطار غلق السنة المالية</span>
+                                        <span className="text-[10px] text-secondary font-normal">
+                                          الرصيد عند الغلق وتاريخ الغلق الخاص بالمدير
+                                        </span>
+                                      </div>
+                                      <input
+                                        type="checkbox"
+                                        checked={stockCardOptions.showFiscalClose}
+                                        onChange={(e) =>
+                                          setStockCardOptions((prev) => ({
+                                            ...prev,
+                                            showFiscalClose: e.target.checked
+                                          }))
+                                        }
+                                        className="rounded text-primary focus:ring-primary w-4 h-4"
+                                      />
+                                    </label>
 
-                              {/* Inspector signature */}
-                              <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer p-2.5 rounded-xl hover:bg-surface-container/50 border border-outline-variant/20 transition-colors">
-                                <div>
-                                  <span className="block font-bold text-primary">ختم وتوقيع مفتش المادة</span>
-                                  <span className="text-[10px] text-secondary font-normal">إدراج خانة زيارة وتأشيرة مفتش التربية الوطنية</span>
+                                    <div className="space-y-2 pt-2 border-t border-outline-variant/20">
+                                      <label className="text-xs font-bold text-secondary block">
+                                        تخصيص مسمى خانات التوقيع (اختياري)
+                                      </label>
+                                      <input
+                                        type="text"
+                                        value={stockCardOptions.officerTitleOverride || ''}
+                                        onChange={(e) =>
+                                          setStockCardOptions((prev) => ({
+                                            ...prev,
+                                            officerTitleOverride: e.target.value
+                                          }))
+                                        }
+                                        placeholder={`الافتراضي: ${activeLabRank}`}
+                                        className="w-full px-3 py-2 rounded-xl border border-outline-variant/30 text-xs font-bold bg-surface focus:border-primary outline-none"
+                                      />
+                                      <input
+                                        type="text"
+                                        value={stockCardOptions.directorTitleOverride || ''}
+                                        onChange={(e) =>
+                                          setStockCardOptions((prev) => ({
+                                            ...prev,
+                                            directorTitleOverride: e.target.value
+                                          }))
+                                        }
+                                        placeholder="الافتراضي: مدير الثانوية / المتوسطة"
+                                        className="w-full px-3 py-2 rounded-xl border border-outline-variant/30 text-xs font-bold bg-surface focus:border-primary outline-none"
+                                      />
+                                    </div>
+                                  </>
+                                )}
+                              </div>
+                            )}
+                          </>
+                        ) : (
+                          <>
+                            <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer pb-2 border-b border-outline-variant/20">
+                              <span>إظهار خانات التوقيعات</span>
+                              <input
+                                type="checkbox"
+                                checked={showSignatures}
+                                onChange={(e) => setLocalShowSignatures(e.target.checked)}
+                                className="rounded text-primary focus:ring-primary w-4 h-4"
+                              />
+                            </label>
+
+                            {showSignatures && (
+                              <div className="space-y-3 pt-1">
+                                {/* Number of signers selector */}
+                                <div className="space-y-1.5">
+                                  <label className="text-xs font-bold text-secondary block">عدد خانات التوقيع الرسمية</label>
+                                  <div className="grid grid-cols-3 gap-1.5">
+                                    {[
+                                      { count: 1, label: 'موقّع واحد', desc: activeLabRank },
+                                      { count: 2, label: 'موقّعان (2)', desc: `${activeLabRank} + المدير` },
+                                      { count: 3, label: '3 موقعين', desc: `${activeLabRank} + الناظر + المدير` }
+                                    ].map((s) => (
+                                      <button
+                                        key={s.count}
+                                        type="button"
+                                        onClick={() => {
+                                          setLocalSignersCount(s.count);
+                                          if (s.count === 3) setLocalShowNazir(true);
+                                          if (s.count < 3) setLocalShowNazir(false);
+                                        }}
+                                        className={`py-2 px-1.5 rounded-xl border text-center transition-all ${
+                                          signersCount === s.count
+                                            ? 'bg-primary text-white border-primary shadow-sm'
+                                            : 'bg-surface text-secondary hover:bg-secondary-container/30 border-outline-variant/20'
+                                        }`}
+                                      >
+                                        <div className="text-xs font-bold">{s.label}</div>
+                                        <div className={`text-[9px] mt-0.5 ${signersCount === s.count ? 'text-white/80' : 'text-neutral-500'}`}>
+                                          {s.desc}
+                                        </div>
+                                      </button>
+                                    ))}
+                                  </div>
                                 </div>
-                                <input
-                                  type="checkbox"
-                                  checked={showInspector}
-                                  onChange={(e) => setLocalShowInspector(e.target.checked)}
-                                  className="rounded text-primary focus:ring-primary w-4 h-4"
-                                />
-                              </label>
-                            </div>
-                          </div>
+
+                                <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer p-2 rounded-xl bg-surface-container/30 border border-outline-variant/10">
+                                  <span>تخصيص موضع ختم المؤسسة الدائري</span>
+                                  <input
+                                    type="checkbox"
+                                    checked={stampSpace}
+                                    onChange={(e) => setLocalStampSpace(e.target.checked)}
+                                    className="rounded text-primary focus:ring-primary w-4 h-4"
+                                  />
+                                </label>
+
+                                <div className="space-y-2 pt-2 border-t border-outline-variant/20">
+                                  <label className="text-xs font-bold text-secondary block">تفعيل وتخصيص الموقعين</label>
+
+                                  {/* Nazir signature and stamp */}
+                                  <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer p-2.5 rounded-xl hover:bg-surface-container/50 border border-outline-variant/20 transition-colors">
+                                    <div>
+                                      <span className="block font-bold text-primary">الناظر (الختم والإمضاء)</span>
+                                      <span className="text-[10px] text-secondary font-normal">إدراج خانة تأشيرة وختم السيد الناظر في التقرير</span>
+                                    </div>
+                                    <input
+                                      type="checkbox"
+                                      checked={showNazir}
+                                      onChange={(e) => {
+                                        const val = e.target.checked;
+                                        setLocalShowNazir(val);
+                                        setLocalSignersCount(val ? 3 : 2);
+                                      }}
+                                      className="rounded text-primary focus:ring-primary w-4 h-4"
+                                    />
+                                  </label>
+
+                                  {/* Economist (المقتصد) signature and stamp */}
+                                  <div className="rounded-xl border border-outline-variant/20 hover:bg-surface-container/50 transition-colors">
+                                    <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer p-2.5">
+                                      <div>
+                                        <span className="block font-bold text-primary">المقتصد (الختم والإمضاء)</span>
+                                        <span className="text-[10px] text-secondary font-normal">إدراج خانة تأشيرة وختم المقتصد / المسير المالي</span>
+                                      </div>
+                                      <input
+                                        type="checkbox"
+                                        checked={showEconomist}
+                                        onChange={(e) => setLocalShowEconomist(e.target.checked)}
+                                        className="rounded text-primary focus:ring-primary w-4 h-4"
+                                      />
+                                    </label>
+                                    {showEconomist && (
+                                      <div className="px-2.5 pb-2.5">
+                                        <input
+                                          type="text"
+                                          value={economistTitle}
+                                          onChange={(e) => setLocalEconomistTitle(e.target.value)}
+                                          placeholder="مثال: المقتصد / المسير المالي"
+                                          aria-label="تخصيص صفة المقتصد"
+                                          className="w-full px-3 py-1.5 rounded-lg border border-outline-variant/30 text-[11px] font-bold bg-surface focus:border-primary outline-none"
+                                        />
+                                      </div>
+                                    )}
+                                  </div>
+
+                                  {/* Teacher signature */}
+                                  <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer p-2.5 rounded-xl hover:bg-surface-container/50 border border-outline-variant/20 transition-colors">
+                                    <div>
+                                      <span className="block font-bold text-primary">توقيع أستاذ(ة) المادة</span>
+                                      <span className="text-[10px] text-secondary font-normal">إدراج خانة توقيع أستاذ المادة المشرف على الحصة</span>
+                                    </div>
+                                    <input
+                                      type="checkbox"
+                                      checked={showTeacher}
+                                      onChange={(e) => setLocalShowTeacher(e.target.checked)}
+                                      className="rounded text-primary focus:ring-primary w-4 h-4"
+                                    />
+                                  </label>
+
+                                  {/* Inspector signature */}
+                                  <label className="flex items-center justify-between text-xs font-bold text-secondary cursor-pointer p-2.5 rounded-xl hover:bg-surface-container/50 border border-outline-variant/20 transition-colors">
+                                    <div>
+                                      <span className="block font-bold text-primary">ختم وتوقيع مفتش المادة</span>
+                                      <span className="text-[10px] text-secondary font-normal">إدراج خانة زيارة وتأشيرة مفتش التربية الوطنية</span>
+                                    </div>
+                                    <input
+                                      type="checkbox"
+                                      checked={showInspector}
+                                      onChange={(e) => setLocalShowInspector(e.target.checked)}
+                                      className="rounded text-primary focus:ring-primary w-4 h-4"
+                                    />
+                                  </label>
+                                </div>
+                              </div>
+                            )}
+                          </>
                         )}
                       </div>
                     )}

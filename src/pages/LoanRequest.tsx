@@ -1,32 +1,27 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import { useSchool } from '../context/SchoolContext';
-import { onSnapshot, query, addDoc, serverTimestamp, getDocs } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType, getUserCollection } from '../firebase';
-import { 
-  Plus, 
-  Printer, 
-  RotateCcw, 
-  Trash2, 
+import { onSnapshot, addDoc, serverTimestamp } from 'firebase/firestore';
+import { handleFirestoreError, OperationType, getUserCollection } from '../firebase';
+import {
+  Plus,
+  RotateCcw,
+  Trash2,
   Save,
-  ArrowRight,
   User,
   Calendar,
   FileText,
   Package,
   MapPin,
   RefreshCw,
-  Search,
-  FileDown,
-  Download,
-  Eye
+  Search
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { cn, formatSchoolWithCommune } from '../lib/utils';
+import { cn, formatSchoolWithCommune, resolveActiveLabRank } from '../lib/utils';
 import { logActivity, LogAction, LogModule } from '../services/loggingService';
-import { usePdfPreview } from '../context/PdfPreviewContext';
 import { usePrintSettings } from '../context/PrintSettingsContext';
+import { useRegisterPageActions } from '../context/PageActionsContext';
 import { PDFService } from '../services/pdfService';
-import { PrintService } from '../services/printService';
+import { useFeedback } from '../context/FeedbackContext';
 
 interface LoanItem {
   id: string;
@@ -51,9 +46,9 @@ interface Equipment {
 }
 
 export default function LoanRequest() {
-  const { schoolId, schoolName, directorate, commune, academicYear } = useSchool();
-  const { openPdfPreview } = usePdfPreview();
+  const { schoolId, schoolName, directorate, commune, academicYear, jobTitle } = useSchool();
   const { openPrintPreview } = usePrintSettings();
+  const { confirm } = useFeedback();
   const [teachers, setTeachers] = useState<Teacher[]>([]);
   const [equipment, setEquipment] = useState<Equipment[]>([]);
   const [isSaving, setIsSaving] = useState(false);
@@ -87,7 +82,7 @@ export default function LoanRequest() {
       unsubTeachers();
       unsubEquip();
     };
-  }, []);
+  }, [schoolId]);
 
   const handleAddRow = () => {
     const newId = (items.length + 1).toString();
@@ -119,8 +114,14 @@ export default function LoanRequest() {
     }));
   };
 
-  const handleReset = () => {
-    if (window.confirm('هل أنت متأكد من مسح كافة البيانات والبدء بنموذج جديد؟')) {
+  const handleReset = async () => {
+    const confirmed = await confirm({
+      title: 'مسح النموذج الحالي',
+      message: 'هل أنت متأكد من مسح كافة البيانات والبدء بنموذج جديد؟',
+      confirmLabel: 'مسح البيانات',
+      tone: 'danger'
+    });
+    if (confirmed) {
       setLoanNum(`${new Date().getFullYear()}/...`);
       setRequestDate(new Date().toISOString().split('T')[0]);
       setReturnDate('');
@@ -172,7 +173,7 @@ export default function LoanRequest() {
       school: schoolName || 'المؤسسة التعليمية',
       commune,
       laboratory: 'مخبر الوسائل والتجهيزات العلمية',
-      academicYear: '2025 / 2026',
+      academicYear: '2026 / 2027',
       date: requestDate
     };
 
@@ -200,31 +201,9 @@ export default function LoanRequest() {
       ],
       notes: 'يتعهد المستعير بالحفاظ على سلامة العتاد وإرجاعه فور الانتهاء من النشاط في حالته الأصلية.',
       schoolInfo,
-      labManagerTitle: 'مسؤول المخبر (الملحق بالمخبر)',
+      labManagerTitle: resolveActiveLabRank(jobTitle),
       principalTitle: 'المستعير (المستفيد من الإعارة)'
     };
-  };
-
-  const handleDownloadWord = () => {
-    const data = getDocumentData();
-    PDFService.exportLabReportWord(data);
-  };
-
-  const handleDownloadPDF = async () => {
-    const data = getDocumentData();
-    await PDFService.exportLabReportPDF({ ...data, save: true });
-  };
-
-  const handlePreviewPDF = async () => {
-    const data = getDocumentData();
-    const doc = await PDFService.exportLabReportPDF({ ...data, save: false });
-    const blob = doc.output('blob');
-    openPdfPreview({
-      file: blob,
-      title: data.title,
-      fileName: `loan_request_${loanNum.replace(/[/\\?%*:|"<>]/g, '_')}.pdf`,
-      category: 'إعارة التجهيزات'
-    });
   };
 
   const handlePrint = async () => {
@@ -242,6 +221,34 @@ export default function LoanRequest() {
       customHtml: html
     });
   };
+
+  const handleExportPdf = async () => {
+    const data = getDocumentData();
+    await PDFService.exportLabReportPDF({
+      ...data,
+      fileName: `loan_request_${loanNum.replace(/[^\w\u0600-\u06FF]+/g, '_')}.pdf`,
+      save: true,
+    });
+  };
+
+  const handleExportWord = () => {
+    const data = getDocumentData();
+    PDFService.exportLabReportWord(data);
+  };
+
+  useRegisterPageActions({
+    pageId: 'loan-request',
+    title: 'طلب إعارة وسائل',
+    subtitle: `رقم السند: ${loanNum} · المستعير: ${teacherName || 'غير محدد'}`,
+    onPrintPreview: handlePrint,
+    printPreviewLabel: 'معاينة وطباعة سند الإعارة',
+    onDirectPrint: handlePrint,
+    directPrintLabel: 'طباعة سند الإعارة',
+    onExportPdf: handleExportPdf,
+    exportPdfLabel: 'تصدير السند PDF رسمي',
+    onExportWord: handleExportWord,
+    exportWordLabel: 'تصدير السند Word (.docx)',
+  });
 
   return (
     <div className="min-h-screen bg-background pb-24 rtl font-sans" dir="rtl">
@@ -261,26 +268,21 @@ export default function LoanRequest() {
           
           <div className="flex items-center gap-3">
             <button 
-              onClick={handleReset}
-              className="p-4 bg-surface-container-low text-on-surface/40 rounded-2xl hover:bg-surface-container hover:text-primary transition-all active:scale-95 shadow-sm"
+              type="button"
+              onClick={handleReset} 
+              className="p-4 bg-surface-container-low text-on-surface/40 rounded-2xl hover:bg-surface-container hover:text-primary transition-all active:scale-95 shadow-sm cursor-pointer"
               title="نموذج جديد"
             >
               <RotateCcw size={24} />
             </button>
             <button 
+              type="button"
               onClick={handleSave}
               disabled={isSaving}
-              className="px-8 py-4 bg-surface text-primary border-2 border-primary/10 rounded-2xl font-black flex items-center gap-2 hover:bg-primary/5 hover:border-primary transition-all shadow-xl active:scale-95 disabled:opacity-50"
+              className="px-8 py-4 bg-primary text-on-primary rounded-2xl font-black flex items-center gap-2 hover:bg-primary/90 transition-all shadow-xl active:scale-95 disabled:opacity-50 cursor-pointer"
             >
               {isSaving ? <RefreshCw size={20} className="animate-spin" /> : <Save size={20} />}
-              حفظ الطلب
-            </button>
-            <button 
-              onClick={handlePrint}
-              className="px-10 py-4 bg-primary text-on-primary rounded-2xl font-black flex items-center gap-2 hover:bg-primary-container shadow-2xl shadow-primary/30 transition-all active:scale-95"
-            >
-              <Printer size={20} />
-              طباعة الطلب
+              <span>حفظ الطلب</span>
             </button>
           </div>
         </div>
@@ -306,7 +308,7 @@ export default function LoanRequest() {
                 <p className="text-sm font-bold text-on-surface/60">وزارة التربية الوطنية</p>
               </div>
               <div className="text-center md:text-left">
-                <p className="text-sm font-black text-primary">السنة الدراسية: <span className="border-b-2 border-primary/20 px-4">{academicYear || '2025/2026'}</span></p>
+                <p className="text-sm font-black text-primary">السنة الدراسية: <span className="border-b-2 border-primary/20 px-4">{academicYear || '2026/2027'}</span></p>
               </div>
             </div>
             
@@ -452,7 +454,7 @@ export default function LoanRequest() {
                   </thead>
                   <tbody>
                     <AnimatePresence initial={false}>
-                      {items.map((item, index) => (
+                      {items.map((item) => (
                         <motion.tr 
                           key={item.id}
                           initial={{ opacity: 0, x: -20 }}
@@ -546,7 +548,7 @@ export default function LoanRequest() {
                   <span className="font-black text-lg">مكان وتاريخ التوقيع</span>
                 </div>
                 <div className="flex items-center gap-4">
-                  <span className="font-bold text-on-surface/60">عين كرشة في:</span>
+                  <span className="font-bold text-on-surface/60">{commune ? `${commune} في:` : 'حرر في:'}</span>
                   <input 
                     type="date"
                     className="flex-1 bg-surface-container-low border-2 border-transparent rounded-2xl px-6 py-4 font-bold focus:border-primary transition-all shadow-inner"

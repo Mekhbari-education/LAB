@@ -1,29 +1,56 @@
 import React, { useState, useEffect } from 'react';
 import { useSchool } from '../context/SchoolContext';
-import { db, getUserCollection } from '../firebase';
+import { getUserCollection } from '../firebase';
 import { getDocs, addDoc, updateDoc, deleteDoc, doc, setDoc, getDoc, query, orderBy, serverTimestamp } from 'firebase/firestore';
-import { 
-  Wallet, Receipt, Users, Plus, Trash2, Edit, CheckCircle2, 
-  Clock, XCircle, FileText, ShoppingCart, AlertCircle, 
-  TrendingDown, TrendingUp, Save, X, Phone, Mail, MapPin,
-  Printer, BookOpen, FlaskConical, Beaker, Cpu, Dna, ShieldAlert,
-  PackageCheck, Search, Filter, Sparkles, Check, ArrowRight, Eye, ChevronDown, Layers,
-  Download, FileDown
+import {
+  Wallet,
+  Users,
+  Plus,
+  Trash2,
+  Edit,
+  CheckCircle2,
+  Clock,
+  XCircle,
+  FileText,
+  ShoppingCart,
+  AlertCircle,
+  TrendingDown,
+  TrendingUp,
+  Save,
+  X,
+  Phone,
+  Mail,
+  MapPin,
+  Printer,
+  BookOpen,
+  FlaskConical,
+  Beaker,
+  Cpu,
+  Dna,
+  ShieldAlert,
+  PackageCheck,
+  Search,
+  Sparkles,
+  Eye,
+  Layers,
+  Download,
+  FileDown
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { usePdfPreview } from '../context/PdfPreviewContext';
-import { 
-  PURCHASE_ORDER_TEMPLATES, 
-  PurchaseOrderTemplate, 
-  calculateTemplateTotal, 
-  OrderTemplateItem 
+import {
+  PURCHASE_ORDER_TEMPLATES,
+  PurchaseOrderTemplate,
+  calculateTemplateTotal
 } from '../data/purchaseOrderTemplates';
 import { 
   PurchaseOrderPrintService, 
   PrintablePurchaseOrder 
 } from '../services/purchaseOrderPrintService';
 import { usePrintSettings } from '../context/PrintSettingsContext';
-import { formatSchoolWithCommune } from '../lib/utils';
+import { useRegisterPageActions } from '../context/PageActionsContext';
+import { useFeedback } from '../context/FeedbackContext';
+import { formatSchoolWithCommune, getCurrentAcademicYear, getCurrentFiscalYear, resolveActiveFiscalYear } from '../lib/utils';
 
 interface Supplier {
   id: string;
@@ -61,20 +88,23 @@ interface PurchaseOrder {
 interface BudgetConfig {
   annualBudget: number;
   fiscalYear: string;
+  fiscalYearMode?: 'auto' | 'manual';
 }
 
 export default function BudgetPurchases() {
-  const { schoolId, schoolName, directorate, commune, schoolLogo } = useSchool();
+  const { schoolId, schoolName, directorate, commune, schoolLogo, academicYear: schoolAcademicYear, fiscalYear: schoolFiscalYear } = useSchool();
   const { openPdfPreview } = usePdfPreview();
   const { openPrintPreview } = usePrintSettings();
+  const { notify, confirm } = useFeedback();
   const [activeTab, setActiveTab] = useState<'orders' | 'templates' | 'suppliers' | 'budget'>('orders');
-  const [loading, setLoading] = useState(true);
+  const [, setLoading] = useState(true);
   
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [orders, setOrders] = useState<PurchaseOrder[]>([]);
   const [budgetConfig, setBudgetConfig] = useState<BudgetConfig>({ 
     annualBudget: 0, 
-    fiscalYear: new Date().getFullYear().toString() 
+    fiscalYear: schoolFiscalYear || getCurrentFiscalYear(),
+    fiscalYearMode: 'auto'
   });
   const [lowStockSuggestions, setLowStockSuggestions] = useState<any[]>([]);
 
@@ -101,7 +131,7 @@ export default function BudgetPurchases() {
 
   const [showBudgetModal, setShowBudgetModal] = useState(false);
   const [showTemplateSelectorModal, setShowTemplateSelectorModal] = useState(false);
-  const [isPrinting, setIsPrinting] = useState(false);
+  const [isPrinting] = useState(false);
 
   useEffect(() => {
     fetchData();
@@ -113,7 +143,13 @@ export default function BudgetPurchases() {
       // Fetch budget
       const budgetDoc = await getDoc(doc(getUserCollection(schoolId, 'budget_config'), 'budget'));
       if (budgetDoc.exists()) {
-        setBudgetConfig(budgetDoc.data() as BudgetConfig);
+        const rawBudget = budgetDoc.data() as BudgetConfig;
+        const fMode = rawBudget.fiscalYearMode === 'manual' ? 'manual' : 'auto';
+        setBudgetConfig({
+          ...rawBudget,
+          fiscalYearMode: fMode,
+          fiscalYear: resolveActiveFiscalYear(rawBudget.fiscalYear, fMode)
+        });
       }
 
       // Fetch suppliers
@@ -166,12 +202,19 @@ export default function BudgetPurchases() {
   };
 
   const handleDeleteSupplier = async (id: string) => {
-    if (!window.confirm('هل أنت متأكد من رغبتك في حذف هذا المورد؟')) return;
+    const ok = await confirm({
+      title: 'حذف المورد',
+      message: 'هل أنت متأكد من رغبتك في حذف هذا المورد نهائياً؟',
+      confirmLabel: 'حذف المورد',
+    });
+    if (!ok) return;
     try {
       await deleteDoc(doc(getUserCollection(schoolId, 'suppliers'), id));
+      notify('تم حذف المورد بنجاح.', 'success');
       fetchData();
     } catch (err) {
       console.error("Failed to delete supplier:", err);
+      notify('تعذر حذف المورد.', 'error');
     }
   };
 
@@ -237,12 +280,19 @@ export default function BudgetPurchases() {
   };
 
   const handleDeleteOrder = async (orderId: string) => {
-    if (!window.confirm('هل أنت متأكد من رغبتك في حذف هذه الطلبية نهائياً؟')) return;
+    const ok = await confirm({
+      title: 'حذف طلبية الشراء',
+      message: 'هل أنت متأكد من رغبتك في حذف هذه الطلبية نهائياً؟',
+      confirmLabel: 'حذف الطلبية',
+    });
+    if (!ok) return;
     try {
       await deleteDoc(doc(getUserCollection(schoolId, 'purchase_orders'), orderId));
+      notify('تم حذف الطلبية بنجاح.', 'success');
       fetchData();
     } catch (err) {
       console.error("Failed to delete order:", err);
+      notify('تعذر حذف الطلبية.', 'error');
     }
   };
 
@@ -259,7 +309,16 @@ export default function BudgetPurchases() {
   const handleSaveBudget = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await setDoc(doc(getUserCollection(schoolId, 'budget_config'), 'budget'), budgetConfig);
+      const autoFiscal = getCurrentFiscalYear();
+      const mode: 'auto' | 'manual' =
+        budgetConfig.fiscalYear?.trim() === autoFiscal || !budgetConfig.fiscalYear?.trim() ? 'auto' : 'manual';
+      const payload: BudgetConfig = {
+        ...budgetConfig,
+        fiscalYear: mode === 'auto' ? autoFiscal : budgetConfig.fiscalYear.trim(),
+        fiscalYearMode: mode,
+      };
+      await setDoc(doc(getUserCollection(schoolId, 'budget_config'), 'budget'), payload);
+      setBudgetConfig(payload);
       setShowBudgetModal(false);
       fetchData();
     } catch (err) {
@@ -334,8 +393,8 @@ export default function BudgetPurchases() {
     schoolName,
     commune,
     customLogoUrl: schoolLogo,
-    academicYear: budgetConfig.fiscalYear ? `${budgetConfig.fiscalYear} / ${Number(budgetConfig.fiscalYear) + 1}` : '2025 / 2026',
-    laboratoryName: 'مخبر العلوم الفيزيائية والطبيعية'
+    academicYear: schoolAcademicYear || getCurrentAcademicYear(new Date(), true),
+    laboratoryName: 'مخبر العلوم الفيزيائية و العلوم الطبيعية'
   });
 
   const buildPrintableOrder = (order: Partial<PurchaseOrder>): PrintablePurchaseOrder => ({
@@ -389,7 +448,7 @@ export default function BudgetPurchases() {
     };
   };
 
-  // Download Purchase Order as Word document (.doc) with exact same form and details as PDF
+  // Download Purchase Order as Word document (.docx) with exact same form and details as PDF
   const handleDownloadOrderWord = (order: Partial<PurchaseOrder>) => {
     try {
       const printable = buildPrintableOrder(order);
@@ -426,7 +485,7 @@ export default function BudgetPurchases() {
     }
   };
 
-  // Download Template as Word document (.doc) with exact same form and details as PDF
+  // Download Template as Word document (.docx) with exact same form and details as PDF
   const handleDownloadTemplateWord = (template: PurchaseOrderTemplate) => {
     try {
       const printable = buildPrintableFromTemplate(template);
@@ -564,6 +623,12 @@ export default function BudgetPurchases() {
       default: return <FileText className={className} />;
     }
   };
+
+  useRegisterPageActions({
+    pageId: 'budget-purchases',
+    title: 'تسيير الميزانية وطلبيات المخبر',
+    subtitle: `${formatSchoolWithCommune(schoolName, commune)} · السنة المالية ${budgetConfig.fiscalYear}`,
+  });
 
   return (
     <div className="p-4 md:p-8 pb-32 max-w-7xl mx-auto font-sans" dir="rtl">
@@ -853,7 +918,7 @@ export default function BudgetPurchases() {
                       <button
                         onClick={() => handleDownloadTemplateWord(tpl)}
                         className="flex-1 min-w-[75px] py-2 bg-blue-500/10 hover:bg-blue-500/20 text-blue-700 dark:text-blue-300 rounded-xl font-bold text-xs flex items-center justify-center gap-1 transition-colors"
-                        title="تحميل كملف Word بنفس تفاصيل وهيئة الـ PDF (.doc)"
+                        title="تحميل كملف Word بنفس تفاصيل وهيئة الـ PDF (.docx)"
                       >
                         <FileDown size={14} />
                         <span>Word</span>
@@ -1036,7 +1101,7 @@ export default function BudgetPurchases() {
                         <div className="flex items-center justify-center gap-1.5 flex-wrap">
                           <button 
                             onClick={() => handleDownloadOrderWord(order)}
-                            title="تحميل سند الطلبية كملف Word بنفس تفاصيل وهيئة الـ PDF (.doc)"
+                            title="تحميل سند الطلبية كملف Word بنفس تفاصيل وهيئة الـ PDF (.docx)"
                             className="p-2 text-blue-600 dark:text-blue-400 hover:bg-blue-500/10 rounded-xl transition-colors flex items-center gap-1 font-bold text-xs"
                           >
                             <FileDown size={16} />
@@ -1253,7 +1318,7 @@ export default function BudgetPurchases() {
                 <button
                   onClick={() => handleDownloadTemplateWord(viewingTemplate)}
                   className="px-3.5 py-2.5 bg-blue-500/10 hover:bg-blue-500/20 text-blue-700 dark:text-blue-300 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-colors"
-                  title="تحميل كملف Word بنفس تفاصيل وهيئة الـ PDF (.doc)"
+                  title="تحميل كملف Word بنفس تفاصيل وهيئة الـ PDF (.docx)"
                 >
                   <FileDown size={15} />
                   <span>تحميل Word</span>
@@ -1339,7 +1404,7 @@ export default function BudgetPurchases() {
                     type="button"
                     onClick={() => handleDownloadOrderWord(currentOrder)}
                     className="px-3 py-1.5 bg-blue-500/10 hover:bg-blue-500/20 text-blue-700 dark:text-blue-300 rounded-xl font-bold text-xs flex items-center gap-1.5 transition-colors"
-                    title="تحميل كملف Word بنفس تفاصيل وهيئة الـ PDF (.doc)"
+                    title="تحميل كملف Word بنفس تفاصيل وهيئة الـ PDF (.docx)"
                   >
                     <FileDown size={14} />
                     <span>Word</span>
@@ -1595,7 +1660,7 @@ export default function BudgetPurchases() {
                   type="button"
                   onClick={() => handleDownloadOrderWord(currentOrder)}
                   className="px-4 py-3 bg-blue-500/10 hover:bg-blue-500/20 text-blue-700 dark:text-blue-300 rounded-xl font-bold text-xs flex items-center gap-2 border border-blue-500/20 transition-colors"
-                  title="تحميل كملف Word بنفس تفاصيل وهيئة الـ PDF (.doc)"
+                  title="تحميل كملف Word بنفس تفاصيل وهيئة الـ PDF (.docx)"
                 >
                   <FileDown size={16} />
                   <span>تحميل Word</span>
@@ -1832,14 +1897,28 @@ export default function BudgetPurchases() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-primary mb-1">السنة المالية / الدراسية</label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-xs font-bold text-primary">السنة المالية</label>
+                    <button
+                      type="button"
+                      onClick={() => setBudgetConfig({ ...budgetConfig, fiscalYear: getCurrentFiscalYear(), fiscalYearMode: 'auto' })}
+                      className="text-[10px] font-bold text-emerald-700 hover:underline"
+                    >
+                      ضبط آلي ({getCurrentFiscalYear()})
+                    </button>
+                  </div>
                   <input 
                     required 
                     type="text" 
                     value={budgetConfig.fiscalYear || ''} 
-                    onChange={e => setBudgetConfig({...budgetConfig, fiscalYear: e.target.value})} 
+                    onChange={e => setBudgetConfig({
+                      ...budgetConfig,
+                      fiscalYear: e.target.value,
+                      fiscalYearMode: e.target.value.trim() === getCurrentFiscalYear() ? 'auto' : 'manual'
+                    })} 
                     className="w-full bg-surface-container px-4 py-2.5 rounded-xl border border-outline-variant focus:border-primary outline-none text-xs" 
                   />
+                  <p className="text-[10px] text-secondary mt-1">تبدأ السنة المالية من جانفي ({getCurrentFiscalYear()})</p>
                 </div>
                 
                 <div className="pt-3 flex gap-3">

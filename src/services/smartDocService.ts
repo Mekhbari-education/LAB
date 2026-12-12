@@ -1,6 +1,7 @@
 import { callGeminiAPI } from './geminiService';
 import { PDFService } from './pdfService';
-import { formatSchoolWithCommune } from '../lib/utils';
+import { formatSchoolWithCommune, getCurrentAcademicYear, replaceLegacyLabRolePlaceholders, resolveActiveLabRank } from '../lib/utils';
+import { downloadHtmlAsDocx } from '../utils/docxExportUtils';
 
 export interface SmartDocItem {
   id: string;
@@ -41,12 +42,13 @@ export interface SchoolContext {
   country?: string;
   ministry?: string;
   academicYear?: string;
+  jobTitle?: string;
 }
 
 const SYSTEM_PROMPT = `
 ROLE & CONTEXT:
 You are an AI Smart Document Generator tailored for educational and administrative institutions in Algeria.
-When a user requests a formal administrative internal communication (مراسلة داخلية / سند طلب مصلحي) originating from a department (e.g., مخبر العلوم الطبيعية والفيزيائية) addressed to the school administration (إدارة المؤسسة):
+When a user requests a formal administrative internal communication (مراسلة داخلية / سند طلب مصلحي) originating from a department (e.g., مخبر العلوم الفيزيائية و العلوم الطبيعية) addressed to the school administration (إدارة المؤسسة):
 
 1. CONTEXT SWITCHING:
    - Immediately switch tone and format from a personal handwriting request (طلب شخصي) to an official administrative internal memo/order (سند طلب داخلي / مراسلة داخلية).
@@ -71,9 +73,10 @@ export async function generateSmartAdminDocument(
   schoolContext: SchoolContext
 ): Promise<SmartAdminDocument> {
   const currentYear = new Date().getFullYear();
-  const academicYear = schoolContext.academicYear || (typeof window !== 'undefined' ? localStorage.getItem('algeria_lab_academic_year') : null) || `${currentYear - 1} / ${currentYear}`;
+  const academicYear = schoolContext.academicYear || (typeof window !== 'undefined' ? localStorage.getItem('algeria_lab_academic_year') : null) || getCurrentAcademicYear(new Date(), true);
   const currentDate = new Date().toISOString().split('T')[0];
   const schoolFormatted = formatSchoolWithCommune(schoolContext.schoolName, schoolContext.commune) || 'المؤسسة التعليمية';
+  const activeRank = resolveActiveLabRank(schoolContext.jobTitle);
 
   try {
     const response = await callGeminiAPI({
@@ -97,7 +100,7 @@ export async function generateSmartAdminDocument(
 حوّل هذا الطلب إلى مراسلة داخلية / سند طلب مصلحي رسمي متكامل وفق البنية الإدارية المعتمدة في الجزائر بصيغة JSON التالية بدقة:
 {
   "title": "سند طلب مصلحي داخلي",
-  "department": "مخبر العلوم الطبيعية والحياة",
+  "department": "مخبر العلوم الفيزيائية و العلوم الطبيعية",
   "recipient": "السيد: مدير المؤسسة التربوية (عن طريق السيد المقتصد)",
   "referenceCode": "رقم: 05 / م.ع.ط / 2026",
   "subject": "طلب توفير مستلزمات وتجهيزات مخبرية",
@@ -114,7 +117,7 @@ export async function generateSmartAdminDocument(
   ],
   "notes": "يرجى التكرم بتسريع الإجراءات نظراً لقرب انطلاق الحصص التطبيقية للثلاثي الجاري.",
   "signers": [
-    "مسؤول المخبر / أستاذ المادة",
+    "${activeRank} / أستاذ المادة",
     "المصالح الاقتصادية (المقتصد)",
     "تأشيرة وموافقة السيد المدير"
   ]
@@ -129,10 +132,20 @@ export async function generateSmartAdminDocument(
       }
     });
 
-    const text = (response?.data as any)?.text;
+    const text = (response?.data as { text?: string } | undefined)?.text;
     if (text) {
-      const parsed = JSON.parse(text.trim());
-      const items: SmartDocItem[] = (parsed.items || []).map((it: any, idx: number) => ({
+      const parsed = JSON.parse(text.trim()) as {
+        items?: Array<Partial<SmartDocItem>>;
+        title?: string;
+        department?: string;
+        recipient?: string;
+        referenceCode?: string;
+        subject?: string;
+        contextAndPurpose?: string;
+        notes?: string;
+        signers?: string[];
+      };
+      const items: SmartDocItem[] = (parsed.items || []).map((it, idx: number) => ({
         id: `item_${Date.now()}_${idx}`,
         itemNumber: it.itemNumber || (idx + 1).toString().padStart(2, '0'),
         designation: it.designation || '',
@@ -145,7 +158,7 @@ export async function generateSmartAdminDocument(
       const doc: SmartAdminDocument = {
         id: `smart_doc_${Date.now()}`,
         title: parsed.title || 'سند طلب مصلحي داخلي',
-        department: parsed.department || 'مخبر العلوم والتكنولوجيا',
+        department: parsed.department || 'مخبر العلوم الفيزيائية و العلوم الطبيعية',
         recipient: parsed.recipient || 'السيد: مدير المؤسسة التربوية (عن طريق السيد المقتصد)',
         academicYear,
         date: currentDate,
@@ -154,7 +167,9 @@ export async function generateSmartAdminDocument(
         contextAndPurpose: parsed.contextAndPurpose || 'يشرفني أن أتقدم إلى سيادتكم المحترمة بهذا السند المصلحي قصد التكرم بالموافقة على تزويد المخبر بالمواد والوسائل المبينة أدناه.',
         items,
         notes: parsed.notes || 'تم ترتيب المواد وفق درجة الأولوية البيداغوجية لتنفيذ البرامج الرسمية.',
-        signers: parsed.signers || ['مسؤول المخبر / أستاذ المادة', 'المصالح المادية والمالية (المقتصد)', 'تأشيرة وموافقة السيد المدير'],
+        signers: Array.isArray(parsed.signers)
+          ? parsed.signers.map((s: string) => replaceLegacyLabRolePlaceholders(s, activeRank))
+          : [`${activeRank} / أستاذ المادة`, 'المصالح المادية والمالية (المقتصد)', 'تأشيرة وموافقة السيد المدير'],
         approvalOptions: {
           principalDecision: 'pending',
           principalNotes: '',
@@ -182,9 +197,10 @@ export function generateFallbackSmartDocument(
   const currentYear = new Date().getFullYear();
   const academicYear = schoolContext.academicYear || (typeof window !== 'undefined' ? localStorage.getItem('algeria_lab_academic_year') : null) || `${currentYear - 1} / ${currentYear}`;
   const currentDate = new Date().toISOString().split('T')[0];
+  const activeRank = resolveActiveLabRank(schoolContext.jobTitle);
 
   let title = 'سند طلب مصلحي داخلي';
-  let department = 'مخبر العلوم الطبيعية والفيزيائية';
+  let department = 'مخبر العلوم الفيزيائية و العلوم الطبيعية';
   let subject = 'طلب تزويد المخبر بالعتاد والمواد اللازمة للأعمال التطبيقية';
   let context = 'يشرفنا التوجه إلى سيادتكم المحترمة بهذا السند المصلحي الداخلي قصد التكرم بالموافقة على توفير المواد والتجهيزات البيداغوجية المبينة في الجدول أدناه، حرصاً على السير الحسن للتجارب والدروس التطبيقية المقررة.';
   
@@ -243,7 +259,7 @@ export function generateFallbackSmartDocument(
       }
     ];
   } else if (prompt.includes('فيزياء') || prompt.includes('كهرباء')) {
-    department = 'مخبر العلوم الفيزيائية والتكنولوجيا';
+    department = 'مخبر العلوم الفيزيائية و العلوم الطبيعية';
     subject = 'طلب تزويد مخبر الفيزياء بأجهزة القياس والمولدات الكهربائية';
     defaultItems = [
       {
@@ -274,7 +290,7 @@ export function generateFallbackSmartDocument(
         id: 'item_1',
         itemNumber: '01',
         designation: 'ختم الإمضاء الشخصي (Griffe de signature)',
-        referenceOrSpecs: '38 × 14 مم — الرتبة والاسم فقط (الملحق الرئيس بالمخابر / عسول فيصل) — طابع أوتوماتيكي محبر ذاتياً',
+        referenceOrSpecs: `38 × 14 مم — الرتبة والاسم فقط (${activeRank} / الاسم واللقب) — طابع أوتوماتيكي محبر ذاتياً`,
         unit: 'جهاز',
         quantity: '01',
         purposeOrNotes: 'التأشير الفردي على سجلات الجرد والاستعمال وبطاقات المتابعة'
@@ -303,7 +319,7 @@ export function generateFallbackSmartDocument(
     contextAndPurpose: context,
     items: defaultItems,
     notes: 'تمت معاينة الاحتياجات الميدانية بالتنسيق مع أساتذة المادة وفق الرزنامة البيداغوجية المقررة.',
-    signers: ['مسؤول المخبر / أستاذ المادة', 'المصالح الاقتصادية (المقتصد)', 'تأشيرة وموافقة السيد المدير'],
+    signers: [`${activeRank} / أستاذ المادة`, 'المصالح الاقتصادية (المقتصد)', 'تأشيرة وموافقة السيد المدير'],
     approvalOptions: {
       principalDecision: 'pending',
       principalNotes: '',
@@ -354,7 +370,7 @@ ${doc.notes ? `> **ملاحظة وتوجيهات:** ${doc.notes}\n\n---` : ''}
 - [ ] **مؤجل لميزانية الفصل اللاحق**
 - [ ] **مرفوض مع التعليل**
 
-| ${doc.signers[0] || 'مسؤول المخبر'} | ${doc.signers[1] || 'المقتصد'} | ${doc.signers[2] || 'مدير المؤسسة'} |
+| ${doc.signers[0] || resolveActiveLabRank(schoolContext.jobTitle)} | ${doc.signers[1] || 'المقتصد'} | ${doc.signers[2] || 'مدير المؤسسة'} |
 | :---: | :---: | :---: |
 | *(الاسم، التوقيع والختم)* | *(تأشيرة الاعتماد المالي)* | *(المصادقة والختم الرسمي)* |
 | بتاريخ: .................... | بتاريخ: .................... | بتاريخ: .................... |
@@ -581,22 +597,15 @@ export function generateGoogleDocHtml(doc: SmartAdminDocument, schoolContext: Sc
 }
 
 /**
- * Downloads Word file (.doc) matching the exact Algerian official format.
+ * Downloads Word file (.docx) matching the exact Algerian official format.
  */
 export function downloadSmartDocWord(doc: SmartAdminDocument, schoolContext: SchoolContext): void {
   const html = generateGoogleDocHtml(doc, schoolContext);
-  const blob = new Blob(['\ufeff', html], {
-    type: 'application/msword;charset=utf-8'
+  const safeName = (doc.title + '_' + doc.subject).slice(0, 50);
+  downloadHtmlAsDocx(html, safeName, {
+    orientation: 'portrait',
+    title: doc.title || 'وثيقة إدارية',
   });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  const safeName = (doc.title + '_' + doc.subject).slice(0, 50).replace(/[/\\?%*:|"<>]/g, '_');
-  link.download = `${safeName}.doc`;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 /**

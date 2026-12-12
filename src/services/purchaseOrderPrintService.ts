@@ -1,9 +1,10 @@
 import { PrintService } from './printService';
-import { formatSchoolWithCommune } from '../lib/utils';
+import { formatSchoolWithCommune, getCurrentAcademicYear, resolveActiveLabRank } from '../lib/utils';
 import { PDFService } from './pdfService';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import logo from '/ministry-logo.png';
+import { downloadHtmlAsDocx } from '../utils/docxExportUtils';
 
 export interface PrintableOrderItem {
   name: string;
@@ -43,8 +44,6 @@ export interface SchoolPrintInfo {
 function numberToArabicWords(amount: number): string {
   if (!amount || amount <= 0) return 'صفر دينار جزائري';
   
-  const units = ['', 'واحد', 'اثنان', 'ثلاثة', 'أربعة', 'خمسة', 'ستة', 'سبعة', 'ثمانية', 'تسعة', 'عشرة'];
-  
   // Format with clean thousands separator
   const formatted = new Intl.NumberFormat('ar-DZ').format(Math.round(amount));
   return `${formatted} دينار جزائري فقط لا غير`;
@@ -57,8 +56,8 @@ export class PurchaseOrderPrintService {
   static generateOrderHtml(order: PrintablePurchaseOrder, school: SchoolPrintInfo): string {
     const formattedSchool = formatSchoolWithCommune(school.schoolName, school.commune) || 'المؤسسة التعليمية';
     const directorate = school.directorate || 'مديرية التربية لولاية';
-    const academicYear = school.academicYear || (typeof window !== 'undefined' ? localStorage.getItem('algeria_lab_academic_year') : null) || '2025 / 2026';
-    const labName = school.laboratoryName || 'مخبر العلوم الفيزيائية والطبيعية';
+    const academicYear = school.academicYear || (typeof window !== 'undefined' ? localStorage.getItem('algeria_lab_academic_year') : null) || getCurrentAcademicYear(new Date(), true);
+    const labName = school.laboratoryName || 'مخبر العلوم الفيزيائية و العلوم الطبيعية';
     
     const formattedDate = order.date 
       ? (typeof order.date === 'string' ? order.date : new Date(order.date).toLocaleDateString('ar-DZ', { year: 'numeric', month: 'long', day: 'numeric' }))
@@ -435,8 +434,8 @@ export class PurchaseOrderPrintService {
 
     <div class="signatures-grid">
       <div class="sig-box">
-        <div class="sig-title">مسؤول المخبر (الملحق)</div>
-        <div class="sig-space">توقيع وخاتم المسؤول</div>
+        <div class="sig-title">${resolveActiveLabRank()}</div>
+        <div class="sig-space">توقيع وخاتم المعني</div>
         <div style="font-size: 7.5pt; color: #666;">حرر بتاريخ: ....................</div>
       </div>
 
@@ -447,7 +446,7 @@ export class PurchaseOrderPrintService {
       </div>
 
       <div class="sig-box">
-        <div class="sig-title">السيد رئيس المؤسسة (المدير)</div>
+        <div class="sig-title">السيد مدير المؤسسة :</div>
         <div class="sig-space">موافقة للأمر بالصرف والختم</div>
         <div style="font-size: 7.5pt; color: #666;">في: .............................</div>
       </div>
@@ -473,13 +472,13 @@ export class PurchaseOrderPrintService {
   }
 
   /**
-   * Generates a fully formatted Word Document (.doc) HTML matching the exact same form and details as the PDF
+   * Generates a fully formatted Word Document (.docx) HTML matching the exact same form and details as the PDF
    */
   static generateOrderWordHtml(order: PrintablePurchaseOrder, school: SchoolPrintInfo): string {
     const formattedSchool = formatSchoolWithCommune(school.schoolName, school.commune) || 'المؤسسة التعليمية';
     const directorate = school.directorate || 'مديرية التربية لولاية';
-    const academicYear = school.academicYear || (typeof window !== 'undefined' ? localStorage.getItem('algeria_lab_academic_year') : null) || '2025 / 2026';
-    const labName = school.laboratoryName || 'مخبر العلوم الفيزيائية والطبيعية';
+    const academicYear = school.academicYear || (typeof window !== 'undefined' ? localStorage.getItem('algeria_lab_academic_year') : null) || getCurrentAcademicYear(new Date(), true);
+    const labName = school.laboratoryName || 'مخبر العلوم الفيزيائية و العلوم الطبيعية';
     
     const formattedDate = order.date 
       ? (typeof order.date === 'string' ? order.date : new Date(order.date).toLocaleDateString('ar-DZ', { year: 'numeric', month: 'long', day: 'numeric' }))
@@ -793,8 +792,8 @@ export class PurchaseOrderPrintService {
           <table class="signatures-table" dir="rtl">
             <tr>
               <td>
-                <div class="sig-title">مسؤول المخبر (الملحق)</div>
-                <div class="sig-space">توقيع وخاتم المسؤول</div>
+                <div class="sig-title">${resolveActiveLabRank()}</div>
+                <div class="sig-space">توقيع وخاتم المعني</div>
                 <div style="font-size: 7.5pt; color: #666;">حرر بتاريخ: ....................</div>
               </td>
               <td>
@@ -803,7 +802,7 @@ export class PurchaseOrderPrintService {
                 <div style="font-size: 7.5pt; color: #666;">التأشيرة المالية: ..................</div>
               </td>
               <td>
-                <div class="sig-title">السيد رئيس المؤسسة (المدير)</div>
+                <div class="sig-title">السيد مدير المؤسسة :</div>
                 <div class="sig-space">موافقة للأمر بالصرف والختم</div>
                 <div style="font-size: 7.5pt; color: #666;">في: .............................</div>
               </td>
@@ -824,22 +823,15 @@ export class PurchaseOrderPrintService {
   }
 
   /**
-   * Directly triggers download of purchase order as Microsoft Word (.doc)
+   * Directly triggers download of purchase order as Microsoft Word (.docx)
    */
   static downloadOrderWord(order: PrintablePurchaseOrder, school: SchoolPrintInfo): void {
     const html = this.generateOrderWordHtml(order, school);
-    const blob = new Blob(['\ufeff', html], {
-      type: 'application/msword;charset=utf-8'
+    const safeFilename = `سند_طلب_${order.orderNumber}`;
+    downloadHtmlAsDocx(html, safeFilename, {
+      orientation: 'portrait',
+      title: `سند طلب ${order.orderNumber}`,
     });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    const safeFilename = `سند_طلب_${order.orderNumber}`.replace(/[/\\?%*:|"<>]/g, '_');
-    link.download = `${safeFilename}.doc`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
   }
 
   /**
@@ -855,7 +847,7 @@ export class PurchaseOrderPrintService {
 
     const hasFont = await PDFService.init(doc);
     const fontName = hasFont ? 'ManaraDocs' : 'helvetica';
-    const processArabic = (text: any) => PDFService.processArabic(text);
+    const processArabic = (text: string) => PDFService.processArabic(text);
 
     const pageWidth = doc.internal.pageSize.getWidth();
     const pageHeight = doc.internal.pageSize.getHeight();
@@ -865,8 +857,8 @@ export class PurchaseOrderPrintService {
 
     const formattedSchool = formatSchoolWithCommune(school.schoolName, school.commune) || 'المؤسسة التعليمية';
     const directorate = school.directorate || 'مديرية التربية لولاية';
-    const academicYear = school.academicYear || (typeof window !== 'undefined' ? localStorage.getItem('algeria_lab_academic_year') : null) || '2025 / 2026';
-    const labName = school.laboratoryName || 'مخبر العلوم الفيزيائية والطبيعية';
+    const academicYear = school.academicYear || (typeof window !== 'undefined' ? localStorage.getItem('algeria_lab_academic_year') : null) || getCurrentAcademicYear(new Date(), true);
+    const labName = school.laboratoryName || 'مخبر العلوم الفيزيائية و العلوم الطبيعية';
     const formattedDate = order.date 
       ? (typeof order.date === 'string' ? order.date : new Date(order.date).toLocaleDateString('ar-DZ', { year: 'numeric', month: 'long', day: 'numeric' }))
       : new Date().toLocaleDateString('ar-DZ', { year: 'numeric', month: 'long', day: 'numeric' });
@@ -1013,7 +1005,8 @@ export class PurchaseOrderPrintService {
       }
     });
 
-    currentY = (doc as any).lastAutoTable?.finalY + 4 || currentY + 30;
+    const docWithAutoTable = doc as jsPDF & { lastAutoTable?: { finalY?: number } };
+    currentY = (docWithAutoTable.lastAutoTable?.finalY ?? currentY + 26) + 4;
 
     // 5. Total Box
     if (currentY + 28 > pageHeight - 35) {
@@ -1067,9 +1060,9 @@ export class PurchaseOrderPrintService {
 
     const sigWidth = (contentWidth - 6) / 3;
     const sigTitles = [
-      { title: 'مسؤول المخبر (الملحق)', note: 'توقيع وخاتم المسؤول' },
+      { title: resolveActiveLabRank(), note: 'توقيع وخاتم المعني' },
       { title: 'المقتصد / المسير المالي', note: 'تأشيرة وموافقة المقتصدية' },
-      { title: 'السيد رئيس المؤسسة (المدير)', note: 'موافقة للأمر بالصرف والختم' }
+      { title: 'السيد مدير المؤسسة :', note: 'موافقة للأمر بالصرف والختم' }
     ];
 
     sigTitles.forEach((sig, i) => {
@@ -1091,7 +1084,7 @@ export class PurchaseOrderPrintService {
     });
 
     // 8. Footer
-    const totalPages = (doc as any).internal.getNumberOfPages();
+    const totalPages = (doc as jsPDF & { internal: { getNumberOfPages(): number } }).internal.getNumberOfPages();
     for (let i = 1; i <= totalPages; i++) {
       doc.setPage(i);
       doc.setFont(fontName, 'normal');

@@ -1,47 +1,40 @@
 import React, { useState, useEffect } from 'react';
 import { useSchool } from '../context/SchoolContext';
-import { onSnapshot, query, addDoc, serverTimestamp, getDocs } from 'firebase/firestore';
-import { db, storage, auth, handleFirestoreError, OperationType, getUserCollection } from '../firebase';
+import { auth } from '../firebase';
 import { saveFileWithResilientFallback } from '../lib/fileStorage';
 import { Helmet } from 'react-helmet-async';
-import { formatSchoolWithCommune } from '../lib/utils';
+import { formatSchoolWithCommune, resolveActiveLabRank } from '../lib/utils';
 import { 
   Plus, 
-  Printer, 
   RotateCcw, 
   Trash2, 
   Save,
   User,
   Calendar,
   FileText,
-  Package,
   MapPin,
   RefreshCw,
-  Search,
   FileSignature,
   Trash2 as ScrappingIcon,
   AlertTriangle,
   History,
-  TrendingUp,
   FileText as FileAlt,
   Users,
   Upload,
   Eye,
-  X,
   FileCheck,
-  FileDown,
-  Download
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from '../lib/utils';
 import { logActivity, LogAction, LogModule } from '../services/loggingService';
-import { useSqlCollection } from '../hooks/useSqlCollection';
+import { useFirestoreCollection } from '../hooks/useFirestoreCollection';
 import { Equipment } from '../types/equipment';
-import { createEquipmentScrapping, EquipmentScrappingRecord } from '../lib/api/equipmentScrapping';
+import { createEquipmentScrapping } from '../lib/api/equipmentScrapping';
 import { usePdfPreview } from '../context/PdfPreviewContext';
 import { usePrintSettings } from '../context/PrintSettingsContext';
+import { useRegisterPageActions } from '../context/PageActionsContext';
 import { PDFService } from '../services/pdfService';
-import { PrintService } from '../services/printService';
+import { confirmGlobal } from '../context/FeedbackContext';
 
 interface ScrapItem {
   id: string;
@@ -73,13 +66,13 @@ interface AttachmentDoc {
 type Tab = 'list' | 'pv' | 'proposal' | 'attachments';
 
 export default function EquipmentScrapping() {
-  const { schoolId, schoolName, directorate, commune, academicYear } = useSchool();
+  const { schoolId, schoolName, directorate, commune, academicYear, jobTitle } = useSchool();
+  const activeLabRank = resolveActiveLabRank(jobTitle);
   const { openPdfPreview } = usePdfPreview();
   const { openPrintPreview } = usePrintSettings();
   const [activeTab, setActiveTab] = useState<Tab>('list');
   const [isSaving, setIsSaving] = useState(false);
   const [notification, setNotification] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
-  const [previewDoc, setPreviewDoc] = useState<AttachmentDoc | null>(null);
 
   const handleOpenDocPreview = (doc: AttachmentDoc) => {
     if (doc.file) {
@@ -116,9 +109,9 @@ export default function EquipmentScrapping() {
     date: new Date().toISOString().split('T')[0],
     location: `مخبر الوسائل التعليمية — ${schoolName}`,
     members: [
-      { id: '1', name: '', role: 'مسؤول المخبر', observations: '' },
+      { id: '1', name: '', role: activeLabRank, observations: '' },
       { id: '2', name: '', role: 'رئيس اللجنة', observations: '' }
-    ],
+    ] as CommitteeMember[],
     conclusion: ''
   });
 
@@ -149,8 +142,8 @@ export default function EquipmentScrapping() {
     };
   }, [attachments]);
 
-  const { data: sqlEquipment } = useSqlCollection<Equipment>('equipment', '/api/db/equipment');
-  const { data: sqlTeachers } = useSqlCollection<any>('teachers', '/api/db/teachers');
+  const { data: sqlEquipment } = useFirestoreCollection<Equipment>('equipment');
+  const { data: sqlTeachers } = useFirestoreCollection<any>('teachers');
 
   useEffect(() => {
     if (sqlEquipment.length > 0) {
@@ -195,8 +188,14 @@ export default function EquipmentScrapping() {
     setPvData({ ...pvData, members: [...pvData.members, { id: (pvData.members.length + 1).toString(), name: '', role: '', observations: '' }] });
   };
 
-  const handleReset = () => {
-    if (window.confirm('بدء نموذج جديد؟ سيتم مسح البيانات الحالية.')) {
+  const handleReset = async () => {
+    const confirmed = await confirmGlobal({
+      title: 'نموذج إسقاط جديد',
+      message: 'بدء نموذج جديد؟ سيتم مسح البيانات الحالية.',
+      confirmLabel: 'مسح والبدء من جديد',
+      tone: 'danger'
+    });
+    if (confirmed) {
       setScrapItems([{ id: '1', inventoryNum: '', name: '', acquisitionDate: '', quantity: 1, reason: 'تلف كامل', state: 'عاطلة', acquisitionValue: '', estimatedValue: '', notes: '' }]);
     }
   };
@@ -238,13 +237,13 @@ export default function EquipmentScrapping() {
       });
       
       await logActivity(schoolId, LogAction.CREATE, LogModule.EQUIPMENT, `سجل إسقاط بملفات مرفقة رقم: ${proposalData.num}`, savedRecord.id);
-      setNotification({ message: 'تم حفظ السجل والملفات بنجاح في قاعدة البيانات السحابية PostgreSQL!', type: 'success' });
+      setNotification({ message: 'تم حفظ السجل والملفات بنجاح!', type: 'success' });
     } catch (e: any) {
       if (e.message?.includes('storage')) {
          console.error('Storage Upload Error:', e);
-         setNotification({ message: 'خطأ في رفع الملفات. تأكد من إعدادات سعة التخزين (Storage Rules).', type: 'error' });
+         setNotification({ message: 'خطأ في رفع الملفات. تأكد من إعدادات سعة التخزين.', type: 'error' });
       } else {
-         handleFirestoreError(e, OperationType.CREATE, 'scrapping_records');
+         console.error('Failed saving scrapping record:', e);
          setNotification({ message: 'خطأ في الحفظ.', type: 'error' });
       }
     } finally {
@@ -295,7 +294,7 @@ export default function EquipmentScrapping() {
       school: schoolName || 'المؤسسة التعليمية',
       commune,
       laboratory: 'مخبر الوسائل والتجهيزات التعليمية',
-      academicYear: '2025 / 2026',
+      academicYear: '2026 / 2027',
       date: new Date().toLocaleDateString('ar-DZ')
     };
 
@@ -323,7 +322,7 @@ export default function EquipmentScrapping() {
         ],
         notes: 'تمت معاينة هذه التجهيزات والتأكد من عدم جدوى إصلاحها تقنياً واقتصادياً.',
         schoolInfo,
-        labManagerTitle: 'مسؤول المخبر (الملحق)',
+        labManagerTitle: activeLabRank,
         principalTitle: 'مدير(ة) المؤسسة'
       };
     } else if (mode === 'pv') {
@@ -355,7 +354,7 @@ export default function EquipmentScrapping() {
         ['تاريخ التحرير', proposalData.date],
         ['الموجه إليه', proposalData.to],
         ['الموضوع', proposalData.subject],
-        ['المُقدّم / المقترح', proposalData.presenter || 'مسؤول المخبر'],
+        ['المُقدّم / المقترح', proposalData.presenter || activeLabRank],
         ['مبررات وأسباب الإسقاط', proposalData.justification || 'تلف المعدات وعدم صلاحيتها للعمليات البيداغوجية والتعليمية.']
       ];
       return {
@@ -366,8 +365,8 @@ export default function EquipmentScrapping() {
         fileName: `proposal_scrapping_${new Date().toISOString().split('T')[0]}`,
         notes: 'بناءً على التقرير التقني المعد من طرف اللجنة المشتركة، نقترح الموافقة على إجراءات الإسقاط.',
         schoolInfo,
-        labManagerTitle: 'مقدم الاقتراح (مسؤول المخبر)',
-        principalTitle: 'موافقة وتأشيرة رئيس المؤسسة'
+        labManagerTitle: `مقدم الاقتراح (${activeLabRank})`,
+        principalTitle: 'موافقة وتأشيرة مدير المؤسسة'
       };
     }
   };
@@ -410,6 +409,31 @@ export default function EquipmentScrapping() {
     });
   };
 
+  const scrapDocTab: Tab = activeTab === 'attachments' ? 'list' : activeTab;
+  const scrapTabLabel =
+    scrapDocTab === 'list' ? 'القائمة' : scrapDocTab === 'pv' ? 'المحضر' : 'نموذج الاقتراح';
+
+  useRegisterPageActions({
+    pageId: 'equipment-scrapping',
+    title: 'إسقاط التجهيزات',
+    subtitle:
+      scrapDocTab === 'list'
+        ? `قائمة التجهيزات المقترح إسقاطها (${scrapItems.length})`
+        : scrapDocTab === 'pv'
+        ? `محضر المعاينة التقنية ${pvData.num}`
+        : `نموذج اقتراح إسقاط ${proposalData.num}`,
+    onPrintPreview: () => handlePrintDocument(scrapDocTab),
+    printPreviewLabel: `معاينة وطباعة ${scrapTabLabel}`,
+    onPdfPreview: () => handlePreviewPDF(scrapDocTab),
+    pdfPreviewLabel: `معاينة ${scrapTabLabel} PDF (عربي)`,
+    onDirectPrint: () => handlePrintDocument(scrapDocTab),
+    directPrintLabel: `طباعة ${scrapTabLabel}`,
+    onExportPdf: () => handleDownloadPDF(scrapDocTab),
+    exportPdfLabel: `تصدير ${scrapTabLabel} PDF رسمي`,
+    onExportWord: () => handleDownloadWord(scrapDocTab),
+    exportWordLabel: `تصدير ${scrapTabLabel} Word (.docx)`,
+  });
+
   return (
     <div className="min-h-screen bg-background pb-24 rtl font-sans" dir="rtl">
       <Helmet>
@@ -430,41 +454,10 @@ export default function EquipmentScrapping() {
           </div>
           
           <div className="flex items-center gap-2.5 flex-wrap">
-            <button title="إعادة تهيئة النموذج" aria-label="إعادة تهيئة النموذج" onClick={handleReset} className="p-3.5 bg-surface border border-outline/10 text-on-surface/40 rounded-2xl hover:text-primary transition-all active:scale-95 shadow-sm"><RotateCcw size={20} /></button>
-            <button onClick={handleSave} disabled={isSaving} className="px-6 py-3.5 bg-surface text-primary border-2 border-primary/10 rounded-2xl font-black flex items-center gap-2 hover:border-primary transition-all shadow-xl active:scale-95 disabled:opacity-50 text-xs">
+            <button title="إعادة تهيئة النموذج" aria-label="إعادة تهيئة النموذج" onClick={handleReset} className="p-3.5 bg-surface border border-outline/10 text-on-surface/40 rounded-2xl hover:text-primary transition-all active:scale-95 shadow-sm cursor-pointer"><RotateCcw size={20} /></button>
+            <button onClick={handleSave} disabled={isSaving} className="px-6 py-3.5 bg-primary text-on-primary rounded-2xl font-black flex items-center gap-2 hover:bg-primary/90 transition-all shadow-md active:scale-95 disabled:opacity-50 text-xs cursor-pointer">
               {isSaving ? <RefreshCw className="animate-spin" size={18} /> : <Save size={18} />}
-              حفظ السجل
-            </button>
-            
-            <button 
-              onClick={() => handleDownloadWord(activeTab)} 
-              className="px-5 py-3.5 bg-blue-500/10 hover:bg-blue-500/20 text-blue-700 dark:text-blue-300 border border-blue-500/20 rounded-2xl font-black flex items-center gap-2 transition-all active:scale-95 text-xs shadow-sm"
-              title="تحميل كملف Word بنفس تفاصيل وهيئة الـ PDF (.doc)"
-            >
-              <FileDown size={18} />
-              تحميل Word
-            </button>
-
-            <button 
-              onClick={() => handleDownloadPDF(activeTab)} 
-              className="px-5 py-3.5 bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 border border-rose-500/20 rounded-2xl font-black flex items-center gap-2 transition-all active:scale-95 text-xs shadow-sm"
-              title="تحميل كملف PDF رسمي"
-            >
-              <Download size={18} />
-              تحميل PDF
-            </button>
-
-            <button 
-              onClick={() => handlePreviewPDF(activeTab)} 
-              className="p-3.5 bg-teal-500/10 hover:bg-teal-500/20 text-teal-700 dark:text-teal-300 rounded-2xl font-black flex items-center gap-2 transition-all active:scale-95 shadow-sm"
-              title="معاينة PDF في المتصفح"
-            >
-              <Eye size={18} />
-            </button>
-
-            <button onClick={() => handlePrintDocument(activeTab)} className="px-6 py-3.5 bg-primary text-on-primary rounded-2xl font-black flex items-center gap-2 hover:bg-primary-container shadow-2xl transition-all active:scale-95 text-xs">
-              <Printer size={18} />
-              طباعة {activeTab === 'list' ? 'القائمة' : activeTab === 'pv' ? 'المحضر' : 'النموذج'}
+              <span>حفظ السجل</span>
             </button>
           </div>
         </div>
@@ -497,7 +490,7 @@ export default function EquipmentScrapping() {
                   <p className="text-sm">وزارة التربية الوطنية</p>
                 </div>
                 <div className="md:text-left text-primary font-black">
-                  <p className="text-sm">السنة الدراسية: <span className="border-b-2 border-primary/20 px-4">{academicYear || '2025/2026'}</span></p>
+                  <p className="text-sm">السنة الدراسية: <span className="border-b-2 border-primary/20 px-4">{academicYear || '2026/2027'}</span></p>
                 </div>
              </div>
              
@@ -688,10 +681,10 @@ export default function EquipmentScrapping() {
             <div className="pt-16 border-t-2 border-outline/5 flex flex-col md:flex-row justify-between items-end gap-12">
                <div className="space-y-4">
                   <div className="flex items-center gap-3 font-bold text-on-surface/60">
-                    <span>حرر بـ عين كرشة في:</span>
+                    <span>{commune ? `حرر بـ ${commune} في:` : 'حرر في:'}</span>
                     <span className="border-b-2 border-outline/10 h-8 min-w-[150px] inline-block">{new Date().toLocaleDateString('ar-DZ')}</span>
                   </div>
-                  <div className="h-40 w-72 border-2 border-dashed border-primary/10 rounded-[32px] flex items-center justify-center text-[10px] font-black text-primary/20 uppercase tracking-[0.3em]">توقيع مسؤول المخبر</div>
+                  <div className="h-40 w-72 border-2 border-dashed border-primary/10 rounded-[32px] flex items-center justify-center text-[10px] font-black text-primary/20 uppercase tracking-[0.3em]">توقيع {activeLabRank}</div>
                </div>
                
                <div className="h-48 w-80 border-2 border-dashed border-primary/10 rounded-[48px] flex flex-col items-center justify-center gap-4 group">
@@ -739,7 +732,19 @@ function TabButton({ active, onClick, icon, label, color }: { active: boolean, o
   );
 }
 
-function InputField({ label, value, onChange, icon, type = 'text' }: any) {
+function InputField({
+  label,
+  value,
+  onChange,
+  icon,
+  type = 'text',
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  icon?: React.ReactNode;
+  type?: string;
+}) {
   return (
     <div className="space-y-2">
       <label className="text-[10px] font-black uppercase text-on-surface/40 mr-2 tracking-widest">{label}</label>

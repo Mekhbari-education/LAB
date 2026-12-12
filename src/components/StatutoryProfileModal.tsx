@@ -1,23 +1,16 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { 
-  ShieldCheck, 
-  Search, 
-  CheckCircle2, 
-  Building2, 
-  GraduationCap, 
-  FlaskConical, 
-  FileCheck, 
-  Wallet, 
-  AlertTriangle, 
-  User, 
-  Phone, 
-  IdCard, 
-  Award, 
-  Save, 
+import {
+  ShieldCheck,
+  Search,
+  CheckCircle2,
+  Building2,
+  GraduationCap,
+  AlertTriangle,
+  IdCard,
+  Award,
+  Save,
   X,
-  Sparkles,
-  School as SchoolIcon,
-  BookOpen
+  Sparkles
 } from 'lucide-react';
 import { 
   OFFICIAL_GRADES, 
@@ -26,14 +19,14 @@ import {
   PersonnelCategoryType, 
   PersonnelCategoryMeta,
   getGradesByPersonnelCategory, 
-  getCorpsByCategory, 
   findGradeByCodeOrName,
   getWorkspaceRoleForGrade 
 } from '../constants/grades';
 import { useUserRole, StatutoryProfileInput, ROLE_CONFIGS } from '../context/UserRoleContext';
-import { useTheme } from '../context/ThemeContext';
 import { cn } from '../lib/utils';
 import { useNavigate } from 'react-router-dom';
+import { auth } from '../firebase';
+import { getWilayasList, getWilayaDetail, WilayaSummary, WilayaDetail } from '../services/schoolDirectoryService';
 
 interface StatutoryProfileModalProps {
   isOpen: boolean;
@@ -47,7 +40,6 @@ export default function StatutoryProfileModal({
   isMandatory = false 
 }: StatutoryProfileModalProps) {
   const { userProfile, completeStatutoryProfile } = useUserRole();
-  const { isDarkMode } = useTheme();
   const navigate = useNavigate();
 
   // Selected Category & Grade
@@ -64,16 +56,16 @@ export default function StatutoryProfileModal({
   // Personal info
   const [fullName, setFullName] = useState(userProfile?.name || '');
   const [nationalId, setNationalId] = useState(userProfile?.nationalId || '');
-  const [phone, setPhone] = useState(userProfile?.phone || '');
+  const [phone, setPhone] = useState(userProfile?.phone || auth.currentUser?.phoneNumber || '');
 
   // Teaching / Lab specifics
   const [teacherSubject, setTeacherSubject] = useState(userProfile?.subject || 'العلوم الفيزيائية والتكنولوجيا');
   const [teacherLevels, setTeacherLevels] = useState<string[]>(userProfile?.levels || ['1 ج م ع ت', '2 ع ت', '3 ع ت']);
-  const [labSpecialty, setLabSpecialty] = useState('مخبر العلوم الفيزيائية');
+  const [labSpecialty] = useState('مخبر العلوم الفيزيائية');
 
   // Institution cascading state
-  const [schoolsDb, setSchoolsDb] = useState<any>(null);
-  const [dirList, setDirList] = useState<{ id: string; name: string; wilayaNum: number }[]>([]);
+  const [currentDirData, setCurrentDirData] = useState<WilayaDetail | null>(null);
+  const [dirList, setDirList] = useState<WilayaSummary[]>([]);
   const [selectedDirectorate, setSelectedDirectorate] = useState(userProfile?.directorate || '');
   const [selectedCommune, setSelectedCommune] = useState(userProfile?.commune || '');
   const [selectedCycle, setSelectedCycle] = useState<'ابتدائي' | 'متوسط' | 'ثانوي'>('متوسط');
@@ -85,49 +77,76 @@ export default function StatutoryProfileModal({
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
-  // Load schools database
+  // Load lightweight wilayas list from server
   useEffect(() => {
     let isMounted = true;
-    import('../data/schools').then(({ SCHOOL_DB }) => {
-      if (!isMounted) return;
-      setSchoolsDb(SCHOOL_DB);
+    getWilayasList()
+      .then((list) => {
+        if (isMounted) setDirList(list);
+      })
+      .catch((err) => {
+        console.warn('Failed to load wilayas list:', err);
+      });
 
-      const list = Object.entries(SCHOOL_DB).map(([id, data]) => {
-        const wilayaNum = parseInt(id.slice(0, 2), 10) || 99;
-        return { id, name: data.name, wilayaNum };
-      }).sort((a, b) => a.wilayaNum - b.wilayaNum || a.name.localeCompare(b.name, 'ar'));
-
-      setDirList(list);
-    }).catch(err => {
-      console.warn('Failed to load schools db:', err);
-    });
-
-    return () => { isMounted = false; };
+    return () => {
+      isMounted = false;
+    };
   }, []);
+
+  // Load selected directorate communes/schools on demand
+  useEffect(() => {
+    let isMounted = true;
+    if (!selectedDirectorate || dirList.length === 0) {
+      setCurrentDirData(null);
+      return;
+    }
+
+    const matchedDir = dirList.find(
+      (d) =>
+        d.id === selectedDirectorate ||
+        d.name === selectedDirectorate ||
+        d.name.includes(selectedDirectorate) ||
+        selectedDirectorate.includes(d.name)
+    );
+
+    if (!matchedDir) {
+      setCurrentDirData(null);
+      return;
+    }
+
+    getWilayaDetail(matchedDir.id)
+      .then((detail) => {
+        if (isMounted) setCurrentDirData(detail);
+      })
+      .catch(() => {
+        if (isMounted) setCurrentDirData(null);
+      });
+
+    return () => {
+      isMounted = false;
+    };
+  }, [selectedDirectorate, dirList]);
 
   // Sync initial userProfile data when available
   useEffect(() => {
-    if (userProfile) {
-      if (userProfile.name && !fullName) setFullName(userProfile.name);
-      if (userProfile.phone && !phone) setPhone(userProfile.phone);
-      if (userProfile.nationalId && !nationalId) setNationalId(userProfile.nationalId);
-      if (userProfile.gradeCode && !selectedGradeCode) {
+    if (userProfile || auth.currentUser?.phoneNumber) {
+      if (userProfile?.name && !fullName) setFullName(userProfile.name);
+      const resolvedPhone = userProfile?.phone || auth.currentUser?.phoneNumber || '';
+      if (resolvedPhone && !phone) setPhone(resolvedPhone);
+      if (userProfile?.nationalId && !nationalId) setNationalId(userProfile.nationalId);
+      if (userProfile?.gradeCode && !selectedGradeCode) {
         setSelectedGradeCode(userProfile.gradeCode);
         const g = findGradeByCodeOrName(userProfile.gradeCode);
         if (g) setSelectedCategoryTitle(g.categoryGroup);
       }
-      if (userProfile.institution && !customSchoolName) {
+      if (userProfile?.institution && !customSchoolName) {
         setCustomSchoolName(userProfile.institution);
       }
     }
   }, [userProfile]);
 
-  const currentDirData = (schoolsDb && selectedDirectorate)
-    ? (schoolsDb[selectedDirectorate] || Object.values(schoolsDb).find((d: any) => d.name === selectedDirectorate || d.name.includes(selectedDirectorate)))
-    : null;
-
   const communesList = currentDirData?.communes
-    ? Object.entries(currentDirData.communes).map(([id, com]: [string, any]) => ({
+    ? Object.entries(currentDirData.communes).map(([id, com]) => ({
         id,
         name: com.name,
         cycles: com.cycles
@@ -135,10 +154,10 @@ export default function StatutoryProfileModal({
     : [];
 
   const currentCommune = currentDirData?.communes?.[selectedCommune]
-    || (currentDirData?.communes && Object.values(currentDirData.communes).find((c: any) => c.name === selectedCommune));
+    || (currentDirData?.communes && Object.values(currentDirData.communes).find((c) => c.name === selectedCommune));
 
-  const schoolsList: any[] = (currentCommune?.cycles && selectedCycle && currentCommune.cycles[selectedCycle])
-    ? [...currentCommune.cycles[selectedCycle]].sort((a: any, b: any) => a.name.localeCompare(b.name, 'ar'))
+  const schoolsList = (currentCommune?.cycles && selectedCycle && currentCommune.cycles[selectedCycle])
+    ? [...currentCommune.cycles[selectedCycle]].sort((a, b) => a.name.localeCompare(b.name, 'ar'))
     : [];
 
   const resolvedSchoolName = isCustomSchool || !schoolsList.length
@@ -154,11 +173,6 @@ export default function StatutoryProfileModal({
     if (!currentGradeObj) return null;
     return getWorkspaceRoleForGrade(currentGradeObj);
   }, [currentGradeObj]);
-
-  const availableCorps = useMemo(() => {
-    if (!selectedCategoryTitle) return [];
-    return getCorpsByCategory(selectedCategoryTitle);
-  }, [selectedCategoryTitle]);
 
   const displayedGrades = useMemo(() => {
     const query = gradeSearchQuery.trim().toLowerCase();

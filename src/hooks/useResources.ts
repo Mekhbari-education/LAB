@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { onSnapshot, query, orderBy } from 'firebase/firestore';
-import { auth, getUserCollection, handleFirestoreError, OperationType } from '../firebase';
+import { auth, authPersistenceReady, getUserCollection } from '../firebase';
+import { attachAuthStateObserver } from '../utils/authPersistence';
 import { useSchool } from '../context/SchoolContext';
 
 export interface ResourceItem {
@@ -13,15 +14,28 @@ export interface ResourceItem {
 
 export function useResources() {
   const { schoolId } = useSchool();
+  const [authUid, setAuthUid] = useState<string | null>(() => auth.currentUser?.uid || null);
   const [resources, setResources] = useState<ResourceItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
-    if (!auth.currentUser) {
+    return attachAuthStateObserver(
+      auth,
+      (u) => {
+        setAuthUid(u?.uid || null);
+      },
+      { persistenceReady: authPersistenceReady }
+    );
+  }, []);
+
+  useEffect(() => {
+    if (!authUid || !schoolId || schoolId === 'school_001') {
+      setResources([]);
       setIsLoading(false);
       return;
     }
 
+    setIsLoading(true);
     const equipmentRef = getUserCollection(schoolId, 'equipment');
     const chemicalsRef = getUserCollection(schoolId, 'chemicals');
 
@@ -39,7 +53,8 @@ export function useResources() {
       });
       setIsLoading(false);
     }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'equipment');
+      console.warn('useResources equipment listener notice:', error?.code || error?.message);
+      setIsLoading(false);
     });
 
     const unsubChemicals = onSnapshot(query(chemicalsRef, orderBy('name')), (snapshot) => {
@@ -57,14 +72,15 @@ export function useResources() {
       });
       setIsLoading(false);
     }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'chemicals');
+      console.warn('useResources chemicals listener notice:', error?.code || error?.message);
+      setIsLoading(false);
     });
 
     return () => {
       unsubEquipment();
       unsubChemicals();
     };
-  }, []);
+  }, [schoolId, authUid]);
 
   return { resources, isLoading };
 }

@@ -1,72 +1,114 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { 
-  signInWithEmailAndPassword, 
-  createUserWithEmailAndPassword, 
-  signInWithPopup, 
+import {
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  signInWithPopup,
   signInWithRedirect,
   getRedirectResult,
   sendPasswordResetEmail,
-  fetchSignInMethodsForEmail,
   linkWithCredential,
-  GoogleAuthProvider, 
+  GoogleAuthProvider,
   FacebookAuthProvider,
-  signInAnonymously
 } from 'firebase/auth';
-import { doc, setDoc, getDoc } from 'firebase/firestore';
-import { auth, db, checkIsAdmin } from '../firebase';
-import { 
-  Lock as LockIcon, 
-  User, 
-  Eye, 
-  EyeOff, 
-  ArrowLeft, 
-  ShieldCheck, 
-  Globe, 
-  UserPlus, 
-  Facebook, 
-  Sun, 
-  Moon, 
-  AlertCircle, 
-  Copy, 
-  Check, 
+import { doc, setDoc, getDoc, serverTimestamp } from 'firebase/firestore';
+import { auth, db, checkIsAdmin, ensureFraudDefenseInitialized } from '../firebase';
+import {
+  extractAuthErrorCode,
+  getFraudDefenseAuthErrorMessage,
+  isFraudDefenseAuthError,
+} from '../utils/fraudDefense';
+import { parseLoginIdentifier } from '../utils/authIdentifier';
+import { resolveEmailForLogin } from '../services/authIdentifierService';
+import { beginAuthTransaction, isInIframeSession } from '../utils/authSessionBootstrap';
+import { syncServerSessionCookie, signOutWithSessionCleanup } from '../utils/authPersistence';
+import {
+  Lock as LockIcon,
+  User,
+  Eye,
+  EyeOff,
+  ArrowLeft,
+  ShieldCheck,
+  Globe,
+  UserPlus,
+  Facebook,
+  Sun,
+  Moon,
+  AlertCircle,
+  Copy,
+  Check,
   ExternalLink,
   GraduationCap,
   KeyRound,
-  ChevronRight,
-  Search,
   CheckCircle2,
   Mail,
-  Shield,
-  Sparkles
+  Sparkles,
+  Building2,
+  BookOpen,
+  RotateCcw,
 } from 'lucide-react';
 import logo from '/ministry-logo.png';
+import labHeroBenchImg from '../assets/images/lab_hero_bench_1796140838229.jpg';
+import labChemGlassImg from '../assets/images/lab_chemistry_glassware_1796140837438.jpg';
+import labOpticsImg from '../assets/images/lab_optics_prism_1796140838155.jpg';
+import labBioMicroscopeImg from '../assets/images/lab_biology_microscope_1796140839314.jpg';
+import labPhysicsCircuitsImg from '../assets/images/lab_physics_circuits_1796140838930.jpg';
+import labReagentShelvesImg from '../assets/images/lab_reagent_shelves_1796140839327.jpg';
 import { cn } from '../lib/utils';
 import { useTheme } from '../context/ThemeContext';
 import { useUserRole, ROLE_CONFIGS } from '../context/UserRoleContext';
+import { useSchool } from '../context/SchoolContext';
 import { ROUTES } from '../config/routes';
-import { Teacher } from '../types/teachers';
-import { getTeachers } from '../lib/api/teachers';
-
-declare global {
-  interface Window {
-    grecaptcha: any;
-  }
-}
+import { normalizeTeacherCode } from '../lib/api/teachers';
 
 interface LoginProps {
   onRoleLogin?: () => void;
 }
 
+interface VerifiedTeacherClaim {
+  code: string;
+  functionalCode: string;
+  schoolId: string;
+  teacherId: string;
+  name: string;
+  subject?: string;
+  rank?: string;
+  levels?: string[];
+  institution?: string;
+  claimed?: boolean;
+  claimedUid?: string | null;
+  claimedEmailHint?: string;
+}
+
+function maskEmailHint(emailValue?: string | null): string {
+  const clean = (emailValue || '').trim();
+  const [localPart, domainPart] = clean.split('@');
+  if (!localPart || !domainPart) return '';
+  return `${localPart.slice(0, 2)}***@${domainPart}`;
+}
+
 export default function Login({ onRoleLogin }: LoginProps) {
   const navigate = useNavigate();
-  const { setRole, setTeacherLogin, syncUserRoleFromAuth } = useUserRole();
+  const { syncUserRoleFromAuth } = useUserRole();
+  const { refreshSchoolData } = useSchool();
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   const [loginTab, setLoginTab] = useState<'email' | 'teacher'>('email');
   const [functionalCode, setFunctionalCode] = useState('');
-  const [teacherSearchQuery, setTeacherSearchQuery] = useState('');
-  const [teachersList, setTeachersList] = useState<Teacher[]>([]);
-  const [teachersLoading, setTeachersLoading] = useState(false);
-  const [isLogin, setIsLogin] = useState(true);
+  const [verifiedClaim, setVerifiedClaim] = useState<VerifiedTeacherClaim | null>(null);
+  const [teacherAuthMode, setTeacherAuthMode] = useState<'signin' | 'signup'>('signin');
+  const [teacherEmail, setTeacherEmail] = useState('');
+  const [teacherPassword, setTeacherPassword] = useState('');
+  const [showTeacherPassword, setShowTeacherPassword] = useState(false);
+
+  const [isLogin] = useState(true);
   const [isResetting, setIsResetting] = useState(false);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -84,20 +126,9 @@ export default function Login({ onRoleLogin }: LoginProps) {
   const { isDarkMode, toggleTheme } = useTheme();
 
   useEffect(() => {
-    // Dynamic loading of reCAPTCHA Enterprise if key is provided
-    const siteKey = import.meta.env.VITE_RECAPTCHA_SITE_KEY;
-    if (siteKey && !document.getElementById('recaptcha-script')) {
-      const script = document.createElement('script');
-      script.id = 'recaptcha-script';
-      script.src = `https://www.google.com/recaptcha/enterprise.js?render=${siteKey}`;
-      script.async = true;
-      script.defer = true;
-      document.head.appendChild(script);
-    }
-
     const ua = navigator.userAgent || navigator.vendor || (window as any).opera;
-    const isFB = ua.indexOf("FBAN") > -1 || ua.indexOf("FBAV") > -1;
-    const isIG = ua.indexOf("Instagram") > -1;
+    const isFB = ua.indexOf('FBAN') > -1 || ua.indexOf('FBAV') > -1;
+    const isIG = ua.indexOf('Instagram') > -1;
     if (isFB || isIG) {
       setIsInAppBrowser(true);
     }
@@ -106,92 +137,39 @@ export default function Login({ onRoleLogin }: LoginProps) {
       try {
         const result = await getRedirectResult(auth);
         if (result && result.user) {
-          setLoading(true);
-          await handlePostLoginUserSync(result.user);
-          const resolvedRole = await syncUserRoleFromAuth(result.user.uid, result.user.email);
+          if (isMountedRef.current) setLoading(true);
+          const releaseTx = beginAuthTransaction();
+          let resolvedRole: keyof typeof ROLE_CONFIGS = 'lab_manager';
+          try {
+            await handlePostLoginUserSync(result.user);
+            resolvedRole = await syncUserRoleFromAuth(result.user.uid, result.user.email);
+            await refreshSchoolData();
+          } finally {
+            releaseTx();
+          }
           onRoleLogin?.();
-          const targetPath = ROLE_CONFIGS[resolvedRole]?.defaultPath || ROUTES.HOME;
-          navigate(targetPath, { replace: true });
+          if (isMountedRef.current) {
+            const targetPath = ROLE_CONFIGS[resolvedRole]?.defaultPath || ROUTES.HOME;
+            navigate(targetPath, { replace: true });
+          }
         }
       } catch (err: any) {
         console.warn('Redirect result warning:', err?.code || err?.message);
-        handleAuthError(err, 'google');
+        if (isMountedRef.current) {
+          handleAuthError(err, 'google');
+        }
       } finally {
-        setLoading(false);
+        if (isMountedRef.current) setLoading(false);
       }
     };
     checkRedirect();
   }, []);
 
-  useEffect(() => {
-    const fetchTeachers = async () => {
-      try {
-        setTeachersLoading(true);
-        const list = await getTeachers();
-        if (Array.isArray(list) && list.length > 0) {
-          setTeachersList(list);
-        } else {
-          // Preloaded secondary teachers sample
-          const defaults: Teacher[] = [
-            {
-              id: 'sample-1',
-              functionalCode: '2024-PHYS-01',
-              name: 'أ. محمد بن العربي',
-              firstName: 'محمد',
-              lastName: 'بن العربي',
-              subject: 'العلوم الفيزيائية والتكنولوجيا',
-              rank: 'أستاذ التعليم الثانوي',
-              birthDate: '1985-05-12',
-              grade: '11',
-              effectiveDate: '2012-09-02',
-              email: 'phys.larbi@education.dz',
-              levels: ['1 ج م ع ت', '2 ع ت', '3 ع ت']
-            },
-            {
-              id: 'sample-2',
-              functionalCode: '2024-SNV-02',
-              name: 'أ. فاطمة الزهراء قاسمي',
-              firstName: 'فاطمة الزهراء',
-              lastName: 'قاسمي',
-              subject: 'علوم الطبيعة والحياة',
-              rank: 'أستاذ رئيسي',
-              birthDate: '1988-11-20',
-              grade: '09',
-              effectiveDate: '2015-09-01',
-              email: 'snv.kacemi@education.dz',
-              levels: ['1 ج م ع ت', '2 ر', '3 ع ت']
-            },
-            {
-              id: 'sample-3',
-              functionalCode: '2024-PHYS-03',
-              name: 'أ. كمال عمراوي',
-              firstName: 'كمال',
-              lastName: 'عمراوي',
-              subject: 'العلوم الفيزيائية والتكنولوجيا',
-              rank: 'أستاذ مكون',
-              birthDate: '1980-03-15',
-              grade: '12',
-              effectiveDate: '2008-09-01',
-              email: 'phys.amraoui@education.dz',
-              levels: ['2 ت ر', '3 ت ر']
-            }
-          ];
-          setTeachersList(defaults);
-        }
-      } catch (e) {
-        console.warn('Failed to load teachers for login', e);
-      } finally {
-        setTeachersLoading(false);
-      }
-    };
-    fetchTeachers();
-  }, []);
-
-  const handleTeacherCodeLogin = async (e?: React.FormEvent, customCode?: string) => {
-    if (e) e.preventDefault();
-    const codeToVerify = (customCode || functionalCode).trim();
-    if (!codeToVerify) {
-      setError('يرجى إدخال رقم التعريف الوظيفي للأستاذ.');
+  const handleVerifyTeacherCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const normalized = normalizeTeacherCode(functionalCode);
+    if (!normalized || normalized.length < 2) {
+      setError('يرجى إدخال رقم التعريف الوظيفي للأستاذ بشكل صحيح.');
       return;
     }
 
@@ -200,78 +178,207 @@ export default function Login({ onRoleLogin }: LoginProps) {
     setSuccessInfo(null);
 
     try {
-      let matched = teachersList.find(t => 
-        (t.functionalCode && t.functionalCode.trim().toLowerCase() === codeToVerify.toLowerCase()) ||
-        (t.id && t.id.toLowerCase() === codeToVerify.toLowerCase()) ||
-        (t.name && t.name.trim().toLowerCase() === codeToVerify.toLowerCase())
-      );
-
-      if (!matched) {
-        try {
-          const { collection, query, where, getDocs } = await import('firebase/firestore');
-          let tQuery = query(collection(db, 'teachers'), where('functionalCode', '==', codeToVerify));
-          let tSnap = await getDocs(tQuery);
-          if (tSnap.empty) {
-            tQuery = query(collection(db, 'teachers'), where('id', '==', codeToVerify));
-            tSnap = await getDocs(tQuery);
-          }
-          if (!tSnap.empty) {
-            const docData = tSnap.docs[0].data();
-            matched = { id: tSnap.docs[0].id, ...docData } as Teacher;
-          }
-        } catch (dbErr) {
-          console.warn('Teacher lookup fallback:', dbErr);
-        }
-      }
-
-      if (!matched) {
-        setError('الرمز الوظيفي غير مسجل في قاعدة الأساتذة. يرجى التأكد من كتابة الرمز بشكل صحيح كما هو مدون في بطاقتك المهنية، أو التواصل مع إدارة المؤسسة لإدراج بياناتك.');
+      const claimSnap = await getDoc(doc(db, 'teacher_claims', normalized));
+      if (!claimSnap.exists()) {
+        setError(
+          'الرمز الوظيفي غير مسجل في دليل الأساتذة. يرجى من إدارة المؤسسة (المدير أو ملحق المخبر) تسجيل الأستاذ والرمز الوظيفي أولاً في صفحة سجل الأساتذة.'
+        );
         setLoading(false);
         return;
       }
 
-      setTeacherLogin(matched);
-
-      try {
-        if (!auth.currentUser) {
-          await signInAnonymously(auth);
-        }
-      } catch (anonErr) {
-        // Session handled locally via role state
-      }
-
-      setSuccessInfo(`مرحباً بك ${matched.name}. جاري نقلك إلى فضاء الأستاذ...`);
-      onRoleLogin?.();
-      setTimeout(() => {
-        navigate(ROUTES.TEACHER_PORTAL, { replace: true });
-      }, 350);
+      const data = claimSnap.data() as VerifiedTeacherClaim;
+      setVerifiedClaim({
+        ...data,
+        code: data.code || normalized,
+      });
+      setTeacherAuthMode(data.claimedUid ? 'signin' : 'signin');
+      setSuccessInfo('تم التحقق من الرمز الوظيفي بنجاح. يرجى تأكيد هويتك عبر حسابك الآمن للمتابعة.');
     } catch (err: any) {
-      console.warn('Teacher code login failed:', err?.code || err?.message);
-      setError('تعذر تسجيل الدخول بالرمز الوظيفي. يرجى المحاولة مرة أخرى.');
+      console.warn('Teacher claim verification failed:', err?.code || err?.message);
+      setError('تعذر التحقق من الرمز الوظيفي حالياً. يرجى التأكد من الاتصال بالإنترنت والمحاولة مجدداً.');
     } finally {
       setLoading(false);
     }
   };
 
+  const finalizeVerifiedTeacherSession = async (loggedUser: any, claim: VerifiedTeacherClaim) => {
+    if (claim.claimed && claim.claimedUid && claim.claimedUid !== loggedUser.uid) {
+      try {
+        await signOutWithSessionCleanup(auth);
+      } catch { /* ignore signOut error before throwing */ }
+      throw new Error(
+        `هذا الرمز الوظيفي مرتبط مسبقاً بحساب آخر (${claim.claimedEmailHint || 'حساب مسجل'}). يرجى تسجيل الدخول بنفس الحساب المرتبط.`
+      );
+    }
+
+    if (!claim.claimedUid) {
+      await setDoc(
+        doc(db, 'teacher_claims', claim.code),
+        {
+          claimed: true,
+          claimedUid: loggedUser.uid,
+          claimedEmailHint: maskEmailHint(loggedUser.email),
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+
+    await setDoc(
+      doc(db, 'users', loggedUser.uid),
+      {
+        uid: loggedUser.uid,
+        email: loggedUser.email || null,
+        name: claim.name,
+        displayName: claim.name,
+        role: 'teacher',
+        schoolId: claim.schoolId,
+        institution: claim.institution || '',
+        nationalId: claim.functionalCode || claim.code,
+        subject: claim.subject || '',
+        grade: claim.rank || '',
+        levels: Array.isArray(claim.levels) ? claim.levels : [],
+        hasCompletedSchoolSetup: true,
+        updatedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    );
+
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('algeria_lab_school_id', claim.schoolId);
+      if (claim.institution) {
+        localStorage.setItem('algeria_lab_school_name', claim.institution);
+      }
+      window.dispatchEvent(new Event('school_changed'));
+    }
+
+    await syncServerSessionCookie(loggedUser);
+    await syncUserRoleFromAuth(loggedUser.uid, loggedUser.email);
+    await refreshSchoolData();
+    onRoleLogin?.();
+    if (isMountedRef.current) {
+      setSuccessInfo(`مرحباً بك ${claim.name}. تم تأكيد الجلسة الآمنة بنجاح...`);
+    }
+  };
+
+  const handleTeacherGoogleVerify = async () => {
+    if (!verifiedClaim) return;
+    setError('');
+    setSuccessInfo(null);
+    setLoading(true);
+    const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: 'select_account' });
+    const releaseTx = beginAuthTransaction();
+
+    try {
+      await ensureFraudDefenseInitialized();
+      const result = await signInWithPopup(auth, provider);
+      await finalizeVerifiedTeacherSession(result.user, verifiedClaim);
+    } catch (err: any) {
+      if (isMountedRef.current) {
+        if (err?.code) {
+          handleAuthError(err, 'google');
+        } else {
+          setError(err?.message || 'تعذر تأكيد حساب الأستاذ عبر Google.');
+        }
+      }
+    } finally {
+      releaseTx();
+      if (isMountedRef.current) {
+        setLoading(false);
+        if (auth.currentUser) {
+          navigate(ROUTES.TEACHER_PORTAL, { replace: true });
+        }
+      }
+    }
+  };
+
+  const handleTeacherEmailVerify = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!verifiedClaim) return;
+
+    const cleanEmail = teacherEmail.trim();
+    if (!cleanEmail || !teacherPassword) {
+      setError('يرجى إدخال البريد الإلكتروني وكلمة المرور.');
+      return;
+    }
+
+    setError('');
+    setSuccessInfo(null);
+    setLoading(true);
+    const releaseTx = beginAuthTransaction();
+
+    try {
+      await ensureFraudDefenseInitialized();
+      let cred;
+      if (teacherAuthMode === 'signup' && !verifiedClaim.claimedUid) {
+        cred = await createUserWithEmailAndPassword(auth, cleanEmail, teacherPassword);
+      } else {
+        cred = await signInWithEmailAndPassword(auth, cleanEmail, teacherPassword);
+      }
+      await finalizeVerifiedTeacherSession(cred.user, verifiedClaim);
+    } catch (err: any) {
+      if (isMountedRef.current) {
+        const code = extractAuthErrorCode(err);
+        if (code === 'auth/user-not-found' || code === 'auth/invalid-credential' || code === 'auth/wrong-password') {
+          setError('بيانات الدخول غير صحيحة. إذا كانت هذه أول مرة تربط فيها رمزك الوظيفي، يمكنك اختيار "تفعيل حساب جديد بهذا البريد" أو المتابعة عبر Google.');
+        } else if (code === 'auth/email-already-in-use') {
+          setError('هذا البريد الإلكتروني مسجل مسبقاً. يرجى اختيار "تسجيل الدخول بحسابي" وإدخال كلمة المرور.');
+        } else if (code === 'auth/weak-password') {
+          setError('كلمة المرور ضعيفة جداً. يجب أن تتكون من 6 أحرف على الأقل.');
+        } else {
+          const fraudMsg = getFraudDefenseAuthErrorMessage(
+            err,
+            typeof window !== 'undefined' ? window.location.hostname : undefined
+          );
+          setError(fraudMsg || err?.message || 'تعذر التحقق من حساب الأستاذ.');
+        }
+      }
+    } finally {
+      releaseTx();
+      if (isMountedRef.current) {
+        setLoading(false);
+        if (auth.currentUser) {
+          navigate(ROUTES.TEACHER_PORTAL, { replace: true });
+        }
+      }
+    }
+  };
+
   const handleResetPassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!email) {
-      setError('يرجى إدخال البريد الإلكتروني أولاً.');
+    const parsedIdentifier = parseLoginIdentifier(email);
+    if (!parsedIdentifier.valid) {
+      setError(parsedIdentifier.error || 'يرجى إدخال البريد الإلكتروني أو اسم المستخدم أو رقم الهاتف.');
       return;
     }
     setError('');
     setSuccessInfo(null);
     setLoading(true);
     try {
-      await sendPasswordResetEmail(auth, email.trim());
-      setSuccessInfo('تم إرسال رابط إعادة تعيين كلمة المرور إلى بريدك الإلكتروني بنجاح. يرجى مراجعة صندوق الوارد (أو مجلد الرسائل غير المرغوب فيها Spam).');
+      await ensureFraudDefenseInitialized();
+      const resolved = await resolveEmailForLogin(email);
+      await sendPasswordResetEmail(auth, resolved.email);
+      setSuccessInfo('تم إرسال رابط إعادة تعيين كلمة المرور إلى البريد الإلكتروني المرتبط بحسابك بنجاح. يرجى مراجعة صندوق الوارد (أو مجلد الرسائل غير المرغوب فيها Spam).');
       setIsResetting(false);
     } catch (err: any) {
-      console.warn('Reset password notice:', err?.code || err?.message);
-      if (err.code === 'auth/user-not-found') {
+      const code = extractAuthErrorCode(err);
+      console.warn('Reset password notice:', code || err?.message);
+      const fraudMsg = getFraudDefenseAuthErrorMessage(
+        err,
+        typeof window !== 'undefined' ? window.location.hostname : undefined
+      );
+      if (fraudMsg) {
+        setError(fraudMsg);
+      } else if (code === 'auth/invalid-login-identifier' || code === 'auth/identifier-not-found') {
+        setError(err.message);
+      } else if (code === 'auth/user-not-found') {
         setError('هذا البريد الإلكتروني غير مسجل لدينا في النظام.');
-      } else if (err.code === 'auth/invalid-email') {
+      } else if (code === 'auth/invalid-email') {
         setError('صيغة عنوان البريد الإلكتروني غير صالحة.');
+      } else if (code === 'auth/internal-error') {
+        setError('حدث خطأ داخلي في خدمة التحقق الأمني. يرجى تحديث الصفحة والمحاولة مجدداً.');
       } else {
         setError('حدث خطأ أثناء محاولة إرسال رابط إعادة التعيين. يرجى المحاولة لاحقاً.');
       }
@@ -284,33 +391,48 @@ export default function Login({ onRoleLogin }: LoginProps) {
     e.preventDefault();
     setError('');
     setSuccessInfo(null);
-    setLoading(true);
-    
-    if (!isLogin && password !== confirmPassword) {
-      setError('كلمات المرور غير متطابقة.');
-      setLoading(false);
+
+    const parsedIdentifier = parseLoginIdentifier(email);
+    if (!parsedIdentifier.valid) {
+      setError(parsedIdentifier.error || 'يرجى إدخال البريد الإلكتروني أو اسم المستخدم أو رقم الهاتف.');
       return;
     }
 
+    if (!isLogin && parsedIdentifier.kind !== 'email') {
+      setError('يرجى إدخال بريد إلكتروني صالح لإنشاء حساب جديد.');
+      return;
+    }
+
+    if (!isLogin && password !== confirmPassword) {
+      setError('كلمات المرور غير متطابقة.');
+      return;
+    }
+
+    setLoading(true);
+    const releaseTx = beginAuthTransaction();
+    let targetPathToNavigate: string | null = null;
+
     try {
+      await ensureFraudDefenseInitialized();
       if (isLogin) {
-        const userCredential = await signInWithEmailAndPassword(auth, email.trim(), password);
+        const resolved = await resolveEmailForLogin(email);
+        const userCredential = await signInWithEmailAndPassword(auth, resolved.email, password);
         const loggedUser = userCredential.user;
         await handlePostLoginUserSync(loggedUser);
         const resolvedRole = await syncUserRoleFromAuth(loggedUser.uid, loggedUser.email);
+        await refreshSchoolData();
         onRoleLogin?.();
         const roleLabel = ROLE_CONFIGS[resolvedRole]?.label || 'النظام';
-        setSuccessInfo(`تم تسجيل الدخول بنجاح بصفتك (${roleLabel}). جاري التوجيه...`);
-        const targetPath = ROLE_CONFIGS[resolvedRole]?.defaultPath || ROUTES.HOME;
-        setTimeout(() => {
-          navigate(targetPath, { replace: true });
-        }, 350);
+        if (isMountedRef.current) {
+          setSuccessInfo(`تم تسجيل الدخول بنجاح بصفتك (${roleLabel}). جاري التوجيه...`);
+        }
+        targetPathToNavigate = ROLE_CONFIGS[resolvedRole]?.defaultPath || ROUTES.HOME;
       } else {
-        const userCredential = await createUserWithEmailAndPassword(auth, email.trim(), password);
+        const userCredential = await createUserWithEmailAndPassword(auth, parsedIdentifier.normalized, password);
         const newUser = userCredential.user;
         const isAdmin = await checkIsAdmin(newUser);
         const defaultRole = isAdmin ? 'director' : 'lab_manager';
-        
+
         await setDoc(doc(db, 'users', newUser.uid), {
           uid: newUser.uid,
           email: newUser.email,
@@ -320,30 +442,46 @@ export default function Login({ onRoleLogin }: LoginProps) {
           createdAt: new Date().toISOString()
         }, { merge: true });
 
+        await syncServerSessionCookie(newUser);
         const resolvedRole = await syncUserRoleFromAuth(newUser.uid, newUser.email);
+        await refreshSchoolData();
         onRoleLogin?.();
-        const targetPath = ROLE_CONFIGS[resolvedRole]?.defaultPath || ROUTES.HOME;
-        navigate(targetPath, { replace: true });
+        targetPathToNavigate = ROLE_CONFIGS[resolvedRole]?.defaultPath || ROUTES.HOME;
       }
     } catch (err: any) {
-      const code = err?.code || '';
-      const isExpectedUserAuthError = [
-        'auth/user-not-found',
-        'auth/wrong-password',
-        'auth/invalid-credential',
-        'auth/invalid-email',
-        'auth/too-many-requests',
-        'auth/user-disabled',
-        'auth/email-already-in-use',
-        'auth/weak-password',
-        'auth/operation-not-allowed',
-      ].includes(code);
+      const code = extractAuthErrorCode(err);
+      const isExpectedUserAuthError =
+        [
+          'auth/user-not-found',
+          'auth/wrong-password',
+          'auth/invalid-credential',
+          'auth/invalid-email',
+          'auth/user-disabled',
+          'auth/email-already-in-use',
+          'auth/weak-password',
+          'auth/operation-not-allowed',
+          'auth/invalid-login-identifier',
+          'auth/identifier-not-found',
+          'auth/internal-error',
+        ].includes(code) || isFraudDefenseAuthError(err);
 
       if (!isExpectedUserAuthError) {
         console.warn('Auth warning:', code || err?.message);
       }
 
-      if (code === 'auth/unauthorized-domain') {
+      if (code === 'auth/invalid-login-identifier' || code === 'auth/identifier-not-found') {
+        setError(err.message);
+        return;
+      }
+
+      const currentHost = typeof window !== 'undefined' ? window.location.hostname : undefined;
+      const fraudDefenseMsg = code !== 'auth/unauthorized-domain'
+        ? getFraudDefenseAuthErrorMessage(err, currentHost)
+        : null;
+
+      if (fraudDefenseMsg) {
+        setError(fraudDefenseMsg);
+      } else if (code === 'auth/unauthorized-domain') {
         setError(
           <div className="text-right p-4 bg-error/5 rounded-2xl border border-error/20">
             <p className="font-black text-error mb-2">النطاق غير مصرح به في إعدادات Firebase</p>
@@ -393,6 +531,8 @@ export default function Login({ onRoleLogin }: LoginProps) {
           setError('تعذر الاتصال بالخادم. يرجى التحقق من اتصالك بالإنترنت.');
         } else if (code === 'auth/user-disabled') {
           setError('تم تعطيل هذا الحساب من قبل إدارة النظام.');
+        } else if (code === 'auth/internal-error') {
+          setError('حدث خطأ داخلي في خدمة المصادقة أو التحقق الأمني. يرجى تحديث الصفحة والمحاولة مجدداً.');
         } else {
           setError('خطأ في تسجيل الدخول. يرجى التحقق من صحة البريد الإلكتروني وكلمة المرور.');
         }
@@ -403,16 +543,25 @@ export default function Login({ onRoleLogin }: LoginProps) {
           setError('كلمة المرور ضعيفة جداً. يجب أن تتكون من 6 أحرف أو أرقام على الأقل.');
         } else if (code === 'auth/operation-not-allowed') {
           setError('إنشاء الحساب بالبريد وكلمة المرور غير مفعل حالياً في Firebase. يرجى المتابعة عبر حساب Google.');
+        } else if (code === 'auth/internal-error') {
+          setError('حدث خطأ داخلي في خدمة المصادقة أو التحقق الأمني. يرجى تحديث الصفحة والمحاولة مجدداً.');
         } else {
           setError('فشل إنشاء الحساب. يرجى المحاولة مرة أخرى.');
         }
       }
     } finally {
-      setLoading(false);
+      releaseTx();
+      if (isMountedRef.current) {
+        setLoading(false);
+        if (targetPathToNavigate) {
+          navigate(targetPathToNavigate, { replace: true });
+        }
+      }
     }
   };
 
   const handlePostLoginUserSync = async (user: any) => {
+    await syncServerSessionCookie(user);
     if (pendingCred) {
       try {
         await linkWithCredential(user, pendingCred);
@@ -426,19 +575,26 @@ export default function Login({ onRoleLogin }: LoginProps) {
     try {
       const userRef = doc(db, 'users', user.uid);
       const userDoc = await getDoc(userRef);
+      const phoneVal = user.phoneNumber || null;
+      const fallbackDisplayName =
+        user.displayName || user.email?.split('@')[0] || phoneVal || 'مستخدم جديد';
 
       if (!userDoc.exists()) {
         await setDoc(userRef, {
           uid: user.uid,
-          email: user.email,
-          displayName: user.displayName || user.email?.split('@')[0] || 'مستخدم جديد',
+          email: user.email || null,
+          ...(phoneVal ? { phone: phoneVal, phoneNumber: phoneVal, normalizedPhone: phoneVal } : {}),
+          displayName: fallbackDisplayName,
           photoURL: user.photoURL || null,
           createdAt: new Date().toISOString()
         }, { merge: true });
       } else {
+        const existingData = userDoc.data();
         await setDoc(userRef, {
-          photoURL: user.photoURL || null,
-          displayName: user.displayName || userDoc.data()?.displayName || user.email?.split('@')[0]
+          photoURL: user.photoURL || existingData?.photoURL || null,
+          ...(phoneVal && !existingData?.phone ? { phone: phoneVal, normalizedPhone: phoneVal } : {}),
+          ...(phoneVal ? { phoneNumber: phoneVal } : {}),
+          displayName: user.displayName || existingData?.displayName || fallbackDisplayName
         }, { merge: true });
       }
     } catch (profileErr) {
@@ -447,13 +603,14 @@ export default function Login({ onRoleLogin }: LoginProps) {
   };
 
   const handleAuthError = (err: any, providerType: 'google' | 'facebook') => {
-    console.warn(`${providerType} login notice:`, err?.code || err?.message);
+    const code = extractAuthErrorCode(err);
+    console.warn(`${providerType} login notice:`, code || err?.message);
     setLoading(false);
 
-    if (err.code === 'auth/unauthorized-domain') {
+    if (code === 'auth/unauthorized-domain') {
       const currentHost = typeof window !== 'undefined' ? window.location.hostname : '';
       const projectId = auth.app.options.projectId || 'education-dz-lab';
-      
+
       setError(
         <div className="text-right p-4 bg-error/10 rounded-2xl border border-error/30 space-y-3">
           <div className="flex items-center gap-2 text-error font-black text-xs">
@@ -491,7 +648,8 @@ export default function Login({ onRoleLogin }: LoginProps) {
           </div>
         </div>
       );
-    } else if (err.code === 'auth/popup-blocked') {
+    } else if (code === 'auth/popup-blocked') {
+      const inIframe = isInIframeSession();
       setError(
         <div className="text-right p-4 bg-amber-500/10 rounded-2xl border border-amber-500/30 space-y-3">
           <p className="font-black text-amber-600 dark:text-amber-400 text-xs flex items-center gap-2">
@@ -499,21 +657,35 @@ export default function Login({ onRoleLogin }: LoginProps) {
             <span>قام المتصفح بحظر نافذة تسجيل الدخول المنبثقة</span>
           </p>
           <p className="text-[11px] text-on-surface/80 leading-relaxed">
-            يرجى السماح بالنوافذ المنبثقة في متصفحك، أو الضغط على الزر أدناه للمتابعة عبر صفحة الدخول المباشرة:
+            {inIframe
+              ? 'يرجى السماح بالنوافذ المنبثقة (Pop-ups) لهذا الموقع في المتصفح ثم الضغط على إعادة المحاولة أدناه، أو تسجيل الدخول بالبريد الإلكتروني وكلمة المرور.'
+              : 'يرجى السماح بالنوافذ المنبثقة في متصفحك، أو الضغط على الزر أدناه للمتابعة عبر صفحة الدخول المباشرة:'}
           </p>
           <button
             type="button"
-            onClick={() => handleGoogleLogin(true)}
+            onClick={() =>
+              providerType === 'facebook'
+                ? handleFacebookLogin(!inIframe)
+                : handleGoogleLogin(!inIframe)
+            }
             className="w-full bg-amber-500 hover:bg-amber-600 text-white py-2.5 rounded-xl text-xs font-black transition-colors"
           >
-            المتابعة عبر إعادة التوجيه
+            {inIframe ? 'إعادة فتح نافذة تسجيل الدخول' : 'المتابعة عبر إعادة التوجيه'}
           </button>
         </div>
       );
-    } else if (err.code === 'auth/popup-closed-by-user' || err.code === 'auth/cancelled-popup-request') {
+    } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
       setError('تم إغلاق نافذة تسجيل الدخول قبل اكتمال العملية. يرجى الضغط مجدداً واختيار حسابك.');
+    } else if (code === 'auth/internal-error') {
+      setError(
+        'حدث خطأ داخلي أثناء الاتصال بخدمة المصادقة (غالباً بسبب قيود النوافذ المنبثقة أو التحقق الأمني داخل إطار المعاينة). يرجى تحديث الصفحة أو استخدام الدخول عبر البريد الإلكتروني وكلمة المرور.'
+      );
     } else {
-      setError(err?.message || `فشل تسجيل الدخول عبر ${providerType === 'google' ? 'جوجل' : 'فيسبوك'}. يرجى المحاولة مرة أخرى.`);
+      const fraudMsg = getFraudDefenseAuthErrorMessage(
+        err,
+        typeof window !== 'undefined' ? window.location.hostname : undefined
+      );
+      setError(fraudMsg || err?.message || `فشل تسجيل الدخول عبر ${providerType === 'google' ? 'جوجل' : 'فيسبوك'}. يرجى المحاولة مرة أخرى.`);
     }
   };
 
@@ -523,11 +695,14 @@ export default function Login({ onRoleLogin }: LoginProps) {
     setLoading(true);
     const provider = new GoogleAuthProvider();
     provider.setCustomParameters({ prompt: 'select_account' });
+    const releaseTx = beginAuthTransaction();
+    let targetPathToNavigate: string | null = null;
 
     try {
+      await ensureFraudDefenseInitialized();
       let loggedUser: any = null;
 
-      if (forceRedirect) {
+      if (forceRedirect && !isInIframeSession()) {
         await signInWithRedirect(auth, provider);
         return;
       }
@@ -536,7 +711,7 @@ export default function Login({ onRoleLogin }: LoginProps) {
         const result = await signInWithPopup(auth, provider);
         loggedUser = result.user;
       } catch (popupErr: any) {
-        if (popupErr.code === 'auth/popup-blocked') {
+        if (popupErr.code === 'auth/popup-blocked' && !isInIframeSession()) {
           console.warn('Popup blocked by browser, falling back to redirect...');
           await signInWithRedirect(auth, provider);
           return;
@@ -547,18 +722,26 @@ export default function Login({ onRoleLogin }: LoginProps) {
       if (loggedUser) {
         await handlePostLoginUserSync(loggedUser);
         const resolvedRole = await syncUserRoleFromAuth(loggedUser.uid, loggedUser.email);
+        await refreshSchoolData();
         onRoleLogin?.();
         const roleLabel = ROLE_CONFIGS[resolvedRole]?.label || 'النظام';
-        setSuccessInfo(`تم تسجيل الدخول بنجاح بصفتك (${roleLabel}). جاري التوجيه...`);
-        const targetPath = ROLE_CONFIGS[resolvedRole]?.defaultPath || ROUTES.HOME;
-        setTimeout(() => {
-          navigate(targetPath, { replace: true });
-        }, 350);
+        if (isMountedRef.current) {
+          setSuccessInfo(`تم تسجيل الدخول بنجاح بصفتك (${roleLabel}). جاري التوجيه...`);
+        }
+        targetPathToNavigate = ROLE_CONFIGS[resolvedRole]?.defaultPath || ROUTES.HOME;
       }
     } catch (err: any) {
-      handleAuthError(err, 'google');
+      if (isMountedRef.current) {
+        handleAuthError(err, 'google');
+      }
     } finally {
-      setLoading(false);
+      releaseTx();
+      if (isMountedRef.current) {
+        setLoading(false);
+        if (targetPathToNavigate) {
+          navigate(targetPathToNavigate, { replace: true });
+        }
+      }
     }
   };
 
@@ -567,11 +750,14 @@ export default function Login({ onRoleLogin }: LoginProps) {
     setSuccessInfo(null);
     setLoading(true);
     const provider = new FacebookAuthProvider();
+    const releaseTx = beginAuthTransaction();
+    let targetPathToNavigate: string | null = null;
 
     try {
+      await ensureFraudDefenseInitialized();
       let loggedUser: any = null;
 
-      if (forceRedirect) {
+      if (forceRedirect && !isInIframeSession()) {
         await signInWithRedirect(auth, provider);
         return;
       }
@@ -580,7 +766,7 @@ export default function Login({ onRoleLogin }: LoginProps) {
         const result = await signInWithPopup(auth, provider);
         loggedUser = result.user;
       } catch (popupErr: any) {
-        if (popupErr.code === 'auth/popup-blocked') {
+        if (popupErr.code === 'auth/popup-blocked' && !isInIframeSession()) {
           console.warn('Popup blocked, falling back to redirect...');
           await signInWithRedirect(auth, provider);
           return;
@@ -591,88 +777,92 @@ export default function Login({ onRoleLogin }: LoginProps) {
       if (loggedUser) {
         await handlePostLoginUserSync(loggedUser);
         const resolvedRole = await syncUserRoleFromAuth(loggedUser.uid, loggedUser.email);
+        await refreshSchoolData();
         onRoleLogin?.();
         const roleLabel = ROLE_CONFIGS[resolvedRole]?.label || 'النظام';
-        setSuccessInfo(`تم تسجيل الدخول بنجاح بصفتك (${roleLabel}). جاري التوجيه...`);
-        const targetPath = ROLE_CONFIGS[resolvedRole]?.defaultPath || ROUTES.HOME;
-        setTimeout(() => {
-          navigate(targetPath, { replace: true });
-        }, 350);
+        if (isMountedRef.current) {
+          setSuccessInfo(`تم تسجيل الدخول بنجاح بصفتك (${roleLabel}). جاري التوجيه...`);
+        }
+        targetPathToNavigate = ROLE_CONFIGS[resolvedRole]?.defaultPath || ROUTES.HOME;
       }
     } catch (err: any) {
-      handleAuthError(err, 'facebook');
+      if (isMountedRef.current) {
+        handleAuthError(err, 'facebook');
+      }
     } finally {
-      setLoading(false);
+      releaseTx();
+      if (isMountedRef.current) {
+        setLoading(false);
+        if (targetPathToNavigate) {
+          navigate(targetPathToNavigate, { replace: true });
+        }
+      }
     }
   };
 
-  const filteredTeachers = teachersList.filter(t => {
-    if (!teacherSearchQuery.trim()) return true;
-    const q = teacherSearchQuery.trim().toLowerCase();
-    return (
-      (t.name && t.name.toLowerCase().includes(q)) ||
-      (t.functionalCode && t.functionalCode.toLowerCase().includes(q)) ||
-      (t.subject && t.subject.toLowerCase().includes(q))
-    );
-  });
-
   return (
     <div className="bg-surface-container-low text-on-surface min-h-screen flex overflow-hidden rtl font-sans" dir="rtl">
-      {/* Left Panel: Photo Mosaic & Institutional Identity (70% on large screens) */}
-      <section className="hidden md:flex md:w-[65%] lg:w-[70%] relative bg-primary-dim p-8 flex-col justify-between overflow-hidden">
+      {/* Left Panel: Photo Mosaic & Institutional Identity */}
+      <section className="hidden md:flex md:w-[62%] lg:w-[68%] relative bg-primary-dim p-8 lg:p-10 flex-col justify-between overflow-hidden">
         {/* Background Mosaic Overlay */}
-        <div className="absolute inset-0 opacity-40 z-0 p-4">
+        <div className="absolute inset-0 opacity-45 z-0 p-4">
           <div className="mosaic-container">
             <div className="rounded-xl overflow-hidden shadow-lg bg-surface-variant col-span-3">
-              <img className="w-full h-full object-cover" data-alt="Laboratory workspace" src="https://lh3.googleusercontent.com/pw/AP1GczM0GuSeqOIu4HjXaxiFY1gk_DLyU6Aa7YA52_xQmRMYonbemhhUSB91x3mCAG9zvL8BimBdC2ydwiQ-weQzy3axW97QF96HYbWmlmepbSe4z7PNXw43k543nd3jVBJIwEmUNuLSipOGjJi1SHW4Qqk=w1000-h667-s-no-gm?authuser=0" referrerPolicy="no-referrer" />
+              <img className="w-full h-full object-cover" alt="مخبر الكيمياء والعلوم الفيزيائية" src={labHeroBenchImg} />
             </div>
             <div className="rounded-xl overflow-hidden shadow-lg bg-surface-variant col-span-2 row-span-1">
-              <img className="w-full h-full object-cover" data-alt="Science laboratory equipment" src="https://lh3.googleusercontent.com/pw/AP1GczM9oE1KF28-A07sotiA8OeP-9g7Yqyh6RD2O8wliqyhfuIU7BLIhOxX28SNvRv2sssSz54P7bO_eXeqnbCiZxATEBsw6R4F6zzIM45gAH1gL-lZTij1ProIIgmAIvRyWVG0-d1BjaB0MfLsUW-TTrc=w1000-h667-s-no-gm?authuser=0" referrerPolicy="no-referrer" />
+              <img className="w-full h-full object-cover" alt="زجاجيات الكيمياء والتحليل" src={labChemGlassImg} />
             </div>
             <div className="rounded-xl overflow-hidden shadow-lg bg-surface-variant">
-              <img className="w-full h-full object-cover" data-alt="Reaction tubes" src="https://lh3.googleusercontent.com/aida-public/AB6AXuC3v04XZdR-wrr-yl9jm1TwqSzZh1tB2Q_b2seHi78Pot77MsMKUR_IfLse_SOAchzoJnl9_QyxHYtsxc5wu26u4ADOAzYFgqR8gRymImjjvvT-bDPHvCmLBkeobQG0AcqNGd6vHpntlBztJ221uKcrlHe0ThJ4WLglF7F8BkpxNeqIax36ScCmlka5P905m6gshhHSbmcp0nBeSVUvuNGqULHF4tyOFKqEbn_cMXOMT09UhVajKnS6za7T-T9mTkBJ2In2H4Gg4-4" referrerPolicy="no-referrer" />
+              <img className="w-full h-full object-cover" alt="تجارب البصريات والموشور" src={labOpticsImg} />
             </div>
             <div className="rounded-xl overflow-hidden shadow-lg bg-surface-variant">
-              <img className="w-full h-full object-cover" data-alt="Modern high school lab" src="https://lh3.googleusercontent.com/pw/AP1GczPdQagS-b6DS31MBTO5A9U4U2LFfXQftpPnDU7RlZUnxdrC5diIftYLgPS55MXCU1P1v9SnBrdUt2ZYr5vUwjl6x-rSzkFvf9tvtH0dhZ2VLAEs3yJNfEFSzJ7hvv-Iq8qVB3GOXYb6c679HsRe2Hc=w1000-h667-s-no-gm?authuser=0" referrerPolicy="no-referrer" />
+              <img className="w-full h-full object-cover" alt="المجهر الضوئي لعلوم الطبيعة والحياة" src={labBioMicroscopeImg} />
             </div>
             <div className="rounded-xl overflow-hidden shadow-lg bg-surface-variant">
-              <img className="w-full h-full object-cover" data-alt="Science workspace" src="https://lh3.googleusercontent.com/aida-public/AB6AXuDPFGMsi61n29fUlKz-g9O3v3RDqIUPJA-Hd-3Eu1vZT6fsKe2dpWiZ7MV1j0aH8pGMUtKYujyGg7yo14gbULLD8FmKF7ag0U5RHVEmXsc0-SeQNOp9JnqjZbQQBPm2DpU7SYOV219H8rSwcmew0izuW-mE8sbqaY5a5URddDsyPQSPBpaQ6Jo9iOTwSDEdGfgCNZQHKxaiBQCz14goom5XhB_lg9h57mvcwYPBjAvGFjRkoFxUUx7K_wexj5aaQKzt7e0fzITXWS8" referrerPolicy="no-referrer" />
+              <img className="w-full h-full object-cover" alt="دارات الكهرباء والفيزياء" src={labPhysicsCircuitsImg} />
             </div>
             <div className="rounded-xl overflow-hidden shadow-lg bg-surface-variant">
-              <img className="w-full h-full object-cover" data-alt="Algerian school science lab" src="https://lh3.googleusercontent.com/aida-public/AB6AXuBuu21W2NVmM2_12ChkPiiiSFralvib0a8U_lpsxVaAOqbHci_xBeb_JzUYm5XLunM43cDfllelPvxX21ruhld2KlTUw8FSodp75yDnZJzIIlbv6blmsbjAaJu19MR8mfi4mkJ-073-m-tswkhO1H2z5du4QRJq_lTCwpirBx8j-3zaZds9KBDsILc4gumE1CcSVNFpmJ0c6dju6Es6rRVo4hqT49j8sgYAEeY1qdkH9a0CkPRigO2YkJrX33Zkvautpubi87g-m7Y" referrerPolicy="no-referrer" />
+              <img className="w-full h-full object-cover" alt="خزانة حفظ المحاليل والكواشف" src={labReagentShelvesImg} />
             </div>
           </div>
         </div>
 
+        {/* Contrast Gradient Scrim */}
+        <div className="absolute inset-0 z-10 bg-gradient-to-t from-primary-dim via-primary-dim/80 to-primary-dim/45 pointer-events-none" />
+
         {/* Branding Content */}
         <div className="relative z-20 h-full flex flex-col justify-between">
           <div className="flex items-center gap-4">
-            <div className="w-16 h-16 bg-surface/10 backdrop-blur-md rounded-2xl flex items-center justify-center p-2 shadow-lg border border-white/10">
-              <img 
+            <div className="w-16 h-16 bg-white/10 backdrop-blur-md rounded-2xl flex items-center justify-center p-2 shadow-lg border border-white/15 shrink-0">
+              <img
                 src={logo}
-                alt="Ministry Logo" 
+                alt="شعار وزارة التربية الوطنية"
                 className="w-full h-full object-contain"
-                referrerPolicy="no-referrer"
               />
             </div>
             <div>
               <h1 className="text-white text-3xl font-black tracking-tight leading-none">الأرضية الرقمية</h1>
-              <p className="text-emerald-300 text-sm mt-1 font-bold">فضاء تسيير المخابر والتجهيزات العلمية</p>
+              <p className="text-emerald-200 text-sm mt-1.5 font-bold">فضاء تسيير المخابر والتجهيزات العلمية</p>
             </div>
           </div>
+
           <div className="mt-auto py-8">
-            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/20 text-emerald-300 text-xs font-bold mb-4 border border-emerald-400/20">
-              <Sparkles size={14} />
+            <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-emerald-500/20 text-emerald-200 text-xs font-bold mb-4 border border-emerald-400/25">
+              <Sparkles size={14} className="shrink-0" />
               <span>نظام موحد لجميع الرتب التربوية والإدارية</span>
             </div>
-            <h2 className="text-white text-5xl lg:text-6xl font-black mb-4 leading-tight">التميز العلمي في <br />قلب المنظومة التربوية</h2>
-            <p className="text-emerald-100/90 text-lg max-w-lg leading-relaxed">
+            <h2 className="text-white text-4xl lg:text-5xl xl:text-6xl font-black mb-4 leading-tight">
+              التميز العلمي في <br />قلب المنظومة التربوية
+            </h2>
+            <p className="text-emerald-100/90 text-base lg:text-lg max-w-xl leading-relaxed">
               منصة مؤسساتية متكاملة تضمن الكشف التلقائي عن رتبة الموظف (مدير، ناظر، أستاذ، مقتصد، ملحق مخبر) وتوجيهه فوراً إلى بوابته المعتمدة.
             </p>
           </div>
-          <div className="flex flex-wrap gap-x-8 gap-y-3 text-white/50 text-xs font-black uppercase tracking-wider border-t border-white/10 pt-4">
-            <span className="flex items-center gap-2 text-white/70">
-              <Globe size={14} aria-hidden="true" /> وزارة التربية الوطنية — الجمهورية الجزائرية
+
+          <div className="flex flex-wrap gap-x-8 gap-y-3 text-white/60 text-xs font-bold border-t border-white/15 pt-4">
+            <span className="flex items-center gap-2 text-white/85">
+              <Globe size={14} aria-hidden="true" className="shrink-0" /> وزارة التربية الوطنية — الجمهورية الجزائرية
             </span>
             <Link className="hover:text-white transition-colors" to="/privacy-policy">سياسة الخصوصية</Link>
             <Link className="hover:text-white transition-colors" to="/terms-of-service">شروط الخدمة</Link>
@@ -681,13 +871,13 @@ export default function Login({ onRoleLogin }: LoginProps) {
         </div>
       </section>
 
-      {/* Right Panel: Unified Auth Form (30-35%) */}
-      <main className="w-full md:w-[35%] lg:w-[30%] bg-surface-container-low relative flex flex-col items-center justify-center p-4 md:p-8 lg:p-8 overflow-y-auto">
-        {/* Theme Toggle */}
-        <button 
+      {/* Right Panel: Unified Auth Form */}
+      <main className="w-full md:w-[38%] lg:w-[32%] bg-surface-container-low relative flex flex-col items-center justify-center p-5 md:p-8 overflow-y-auto">
+        <button
           onClick={toggleTheme}
-          className="absolute top-4 left-4 p-2.5 bg-surface border border-outline/10 hover:bg-secondary-container/50 rounded-full text-primary transition-all z-20 shadow-xs"
+          className="absolute top-4 left-4 p-2.5 bg-surface border border-outline/15 hover:bg-secondary-container/50 rounded-xl text-primary transition-all z-20 shadow-xs"
           title={isDarkMode ? 'الوضع النهاري' : 'الوضع الليلي'}
+          aria-label={isDarkMode ? 'الوضع النهاري' : 'الوضع الليلي'}
         >
           {isDarkMode ? <Sun size={18} /> : <Moon size={18} />}
         </button>
@@ -696,80 +886,87 @@ export default function Login({ onRoleLogin }: LoginProps) {
           {/* Top Header */}
           <div className="text-center mb-5">
             {isInAppBrowser && (
-              <div className="mb-3 p-2.5 bg-primary/10 rounded-2xl border border-primary/20 text-right">
-                <p className="text-[10px] font-black text-primary mb-1 flex items-center gap-1.5">
+              <div className="mb-3 p-2.5 bg-primary/10 rounded-xl border border-primary/20 text-right">
+                <p className="text-[11px] font-black text-primary mb-1 flex items-center gap-1.5">
                   <Globe size={12} /> تنبيه لمستخدمي فيسبوك/إنستغرام
                 </p>
-                <p className="text-[9px] text-on-surface/70 leading-relaxed mb-2">
+                <p className="text-[10px] text-on-surface/75 leading-relaxed mb-2">
                   لتجنب مشاكل تسجيل الدخول، يفضل فتح الموقع في متصفح Chrome الأساسي أو عبر الرابط المباشر.
                 </p>
-                <button 
-                  onClick={() => window.location.href = "https://education-dz-lab.firebaseapp.com"}
-                  className="w-full bg-primary text-on-primary py-1.5 rounded-lg text-[9px] font-black"
+                <button
+                  onClick={() => window.location.href = 'https://education-dz-lab.firebaseapp.com'}
+                  className="w-full bg-primary text-on-primary py-1.5 rounded-lg text-[10px] font-black"
                 >
                   فتح الرابط المباشر المستقر
                 </button>
               </div>
             )}
-            <img 
+            <img
               src={logo}
-              alt="Logo" 
-              className="w-24 h-24 md:w-28 md:h-28 object-contain mx-auto mb-3"
-              referrerPolicy="no-referrer"
+              alt="Logo"
+              className="w-20 h-20 md:w-24 md:h-24 object-contain mx-auto mb-3"
             />
             <h3 className="text-lg md:text-xl font-black text-primary font-serif tracking-tight">الأرضية الرقمية للمخابر</h3>
-            <p className="text-on-surface/60 font-bold text-xs mt-0.5">تسجيل الدخول الموحد مع التوجيه الآلي للرتب</p>
+            <p className="text-on-surface/65 font-bold text-xs mt-1">تسجيل الدخول الموحد مع التوجيه الآلي للرتب</p>
           </div>
 
           {/* Institutional Signup Callout */}
-          <div className="mb-4 p-3 rounded-2xl bg-gradient-to-r from-emerald-500/10 via-primary/10 to-indigo-500/10 border border-primary/20 flex items-center justify-between gap-3 text-right">
-            <div>
+          <div className="mb-4 p-3 rounded-xl bg-surface border border-primary/20 flex items-center justify-between gap-3 text-right shadow-xs">
+            <div className="min-w-0">
               <span className="text-xs font-black text-primary block">موظف جديد بالمؤسسة؟</span>
-              <span className="text-[10px] text-on-surface/70 block">سجّل حسابك المؤسساتي باختيار رتبتك (مدير، ناظر، أستاذ، ملحق مخبر، مقتصد)</span>
+              <span className="text-[11px] text-on-surface/70 block leading-snug">أنشئ حسابك المؤسساتي واختر رتبتك ومؤسستك</span>
             </div>
             <Link
               to={ROUTES.SIGNUP}
-              className="shrink-0 px-3 py-1.5 rounded-xl bg-primary hover:bg-primary/90 text-on-primary text-xs font-black transition-all shadow-xs flex items-center gap-1.5 active:scale-95"
+              className="shrink-0 whitespace-nowrap px-3.5 py-2 rounded-lg bg-primary hover:bg-primary/90 text-on-primary text-xs font-black transition-all shadow-xs flex items-center gap-1.5 active:scale-95"
             >
               <UserPlus size={14} />
               <span>إنشاء حساب</span>
             </Link>
           </div>
 
-          {/* Unified Two-Tab Switcher: 1. Official Email (Unified Auto-Detection) / 2. Teacher Code */}
-          <div className="grid grid-cols-2 gap-1.5 p-1 bg-surface rounded-2xl border border-outline/15 mb-5 shadow-xs">
+          {/* Unified Two-Tab Switcher */}
+          <div className="grid grid-cols-2 gap-1.5 p-1 bg-surface rounded-xl border border-outline/15 mb-5 shadow-xs">
             <button
               type="button"
-              onClick={() => { setLoginTab('email'); setError(''); setSuccessInfo(null); }}
+              onClick={() => {
+                setLoginTab('email');
+                setError('');
+                setSuccessInfo(null);
+              }}
               className={cn(
-                "py-2.5 px-2 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2",
+                'py-2.5 px-2 rounded-lg text-xs font-bold transition-all flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0',
                 loginTab === 'email'
-                  ? "bg-primary text-on-primary shadow-xs font-black"
-                  : "text-on-surface/70 hover:bg-surface-container-high"
+                  ? 'bg-primary text-on-primary shadow-xs font-black'
+                  : 'text-on-surface/70 hover:bg-surface-container-high'
               )}
             >
-              <User size={16} />
+              <User size={15} className="shrink-0" />
               <span>تسجيل الدخول الرسمي</span>
             </button>
 
             <button
               type="button"
-              onClick={() => { setLoginTab('teacher'); setError(''); setSuccessInfo(null); }}
+              onClick={() => {
+                setLoginTab('teacher');
+                setError('');
+                setSuccessInfo(null);
+              }}
               className={cn(
-                "py-2.5 px-2 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2",
+                'py-2.5 px-2 rounded-lg text-xs font-bold transition-all flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0',
                 loginTab === 'teacher'
-                  ? "bg-sky-600 text-white shadow-xs font-black"
-                  : "text-on-surface/70 hover:bg-surface-container-high"
+                  ? 'bg-sky-600 text-white shadow-xs font-black'
+                  : 'text-on-surface/70 hover:bg-surface-container-high'
               )}
             >
-              <GraduationCap size={16} />
+              <GraduationCap size={15} className="shrink-0" />
               <span>فضاء الأساتذة بالرمز</span>
             </button>
           </div>
 
           {/* Success Banner */}
           {successInfo && (
-            <div className="text-xs font-bold p-3.5 rounded-2xl text-center border bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200 border-emerald-300 dark:border-emerald-800 mb-4 flex items-center justify-center gap-2 animate-in fade-in">
+            <div className="text-xs font-bold p-3.5 rounded-xl text-center border bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200 border-emerald-300 dark:border-emerald-800 mb-4 flex items-center justify-center gap-2 animate-in fade-in">
               <CheckCircle2 size={16} className="shrink-0 text-emerald-600 dark:text-emerald-400" />
               <span>{successInfo}</span>
             </div>
@@ -777,31 +974,34 @@ export default function Login({ onRoleLogin }: LoginProps) {
 
           {/* Error Banner */}
           {error && (
-            <div className="text-xs font-black p-3.5 rounded-2xl text-center border bg-error/10 text-error border-error/20 mb-4 animate-shake">
+            <div className="text-xs font-black p-3.5 rounded-xl text-center border bg-error/10 text-error border-error/20 mb-4">
               {error}
             </div>
           )}
 
-          {/* TAB 1: UNIFIED INSTITUTIONAL LOGIN (EMAIL + PASSWORD + GOOGLE) */}
+          {/* TAB 1: UNIFIED INSTITUTIONAL LOGIN */}
           {loginTab === 'email' && (
             <div className="animate-in fade-in duration-200">
               {isResetting ? (
-                <form onSubmit={handleResetPassword} className="space-y-4">
+                <form onSubmit={handleResetPassword} noValidate className="space-y-4">
                   <div className="text-center mb-3">
                     <h4 className="text-base font-black text-primary">استعادة كلمة المرور</h4>
-                    <p className="text-on-surface/60 text-xs mt-1">أدخل بريدك الإلكتروني المؤسساتي وسنرسل لك رابطاً لإعادة التعيين فوراً.</p>
+                    <p className="text-on-surface/65 text-xs mt-1">أدخل البريد الإلكتروني أو اسم المستخدم أو رقم الهاتف وسنرسل رابط الاستعادة إلى بريدك المرتبط.</p>
                   </div>
                   <div className="space-y-1.5 text-right">
-                    <label className="block text-[10px] font-black text-on-surface/50 uppercase tracking-wider mr-1" htmlFor="reset-email">البريد الإلكتروني</label>
+                    <label className="block text-[11px] font-black text-on-surface/60 mr-1" htmlFor="reset-email">
+                      البريد الإلكتروني أو اسم المستخدم أو الهاتف
+                    </label>
                     <div className="relative group">
-                      <div className="absolute inset-y-0 right-0 flex items-center pr-3.5 pointer-events-none text-on-surface/30 group-focus-within:text-primary transition-colors">
+                      <div className="absolute inset-y-0 right-0 flex items-center pr-3.5 pointer-events-none text-on-surface/35 group-focus-within:text-primary transition-colors">
                         <Mail size={18} />
                       </div>
-                      <input 
-                        className="w-full bg-surface border border-outline/20 focus:border-primary focus:bg-surface rounded-xl py-3 pr-11 pl-4 text-on-surface font-bold placeholder-on-surface/20 shadow-xs focus:shadow-md transition-all outline-none text-sm"
-                        id="reset-email" 
-                        type="email" 
-                        placeholder="name@education.dz"
+                      <input
+                        className="w-full bg-surface border border-outline/20 focus:border-primary focus:bg-surface rounded-xl py-3 pr-11 pl-4 text-on-surface font-bold placeholder-on-surface/25 shadow-xs focus:shadow-md transition-all outline-none text-sm dir-ltr text-right"
+                        id="reset-email"
+                        type="text"
+                        autoComplete="username"
+                        placeholder="name@education.dz / username / 0555123456"
                         value={email}
                         onChange={(e) => setEmail(e.target.value)}
                         required
@@ -810,37 +1010,42 @@ export default function Login({ onRoleLogin }: LoginProps) {
                   </div>
 
                   <div className="flex flex-col gap-2.5 pt-2">
-                    <button 
+                    <button
                       disabled={loading}
-                      className="w-full bg-primary hover:bg-primary-container text-on-primary font-black py-3 rounded-xl shadow-md transform active:scale-95 transition-all flex items-center justify-center gap-2 text-sm disabled:opacity-50" 
+                      className="w-full bg-primary hover:bg-primary-container text-on-primary font-black py-3 rounded-xl shadow-md active:scale-95 transition-all flex items-center justify-center gap-2 text-sm disabled:opacity-50"
                       type="submit"
                     >
                       <span>{loading ? 'جاري الإرسال...' : 'إرسال رابط إعادة التعيين'}</span>
                     </button>
-                    <button 
+                    <button
                       type="button"
-                      onClick={() => { setIsResetting(false); setError(''); setSuccessInfo(null); }}
-                      className="text-xs font-bold text-on-surface/60 hover:text-primary transition-colors text-center py-1"
+                      onClick={() => {
+                        setIsResetting(false);
+                        setError('');
+                        setSuccessInfo(null);
+                      }}
+                      className="text-xs font-bold text-on-surface/65 hover:text-primary transition-colors text-center py-1"
                     >
                       العودة لتسجيل الدخول
                     </button>
                   </div>
                 </form>
               ) : (
-                <form onSubmit={handleAuth} className="space-y-3.5">
+                <form onSubmit={handleAuth} noValidate className="space-y-3.5">
                   <div className="space-y-1 text-right">
-                    <label className="block text-[10px] font-black text-on-surface/50 uppercase tracking-wider mr-1" htmlFor="email">
-                      البريد الإلكتروني المؤسساتي
+                    <label className="block text-[11px] font-black text-on-surface/60 mr-1" htmlFor="email">
+                      البريد الإلكتروني أو اسم المستخدم أو رقم الهاتف
                     </label>
                     <div className="relative group">
-                      <div className="absolute inset-y-0 right-0 flex items-center pr-3.5 pointer-events-none text-on-surface/30 group-focus-within:text-primary transition-colors">
+                      <div className="absolute inset-y-0 right-0 flex items-center pr-3.5 pointer-events-none text-on-surface/35 group-focus-within:text-primary transition-colors">
                         <User size={18} />
                       </div>
-                      <input 
-                        className="w-full bg-surface border border-outline/20 focus:border-primary focus:bg-surface rounded-xl py-3 pr-11 pl-4 text-on-surface font-bold placeholder-on-surface/20 shadow-xs focus:shadow-md transition-all outline-none text-sm"
-                        id="email" 
-                        type="email" 
-                        placeholder="name@education.dz أو بريدك الشخصي"
+                      <input
+                        className="w-full bg-surface border border-outline/20 focus:border-primary focus:bg-surface rounded-xl py-3 pr-11 pl-4 text-on-surface font-bold placeholder-on-surface/25 shadow-xs focus:shadow-md transition-all outline-none text-sm dir-ltr text-right"
+                        id="email"
+                        type="text"
+                        autoComplete="username"
+                        placeholder="name@education.dz / username / 0555123456"
                         value={email}
                         onChange={(e) => setEmail(e.target.value)}
                         required
@@ -850,37 +1055,41 @@ export default function Login({ onRoleLogin }: LoginProps) {
 
                   <div className="space-y-1 text-right">
                     <div className="flex justify-between items-center mr-1">
-                      <label className="block text-[10px] font-black text-on-surface/50 uppercase tracking-wider" htmlFor="password">
+                      <label className="block text-[11px] font-black text-on-surface/60" htmlFor="password">
                         كلمة المرور
                       </label>
                       {isLogin && (
-                        <button 
+                        <button
                           type="button"
-                          onClick={() => { setIsResetting(true); setError(''); setSuccessInfo(null); }}
-                          className="text-[10px] text-primary font-bold hover:underline"
+                          onClick={() => {
+                            setIsResetting(true);
+                            setError('');
+                            setSuccessInfo(null);
+                          }}
+                          className="text-[11px] text-primary font-bold hover:underline"
                         >
                           نسيت كلمة المرور؟
                         </button>
                       )}
                     </div>
                     <div className="relative group">
-                      <div className="absolute inset-y-0 right-0 flex items-center pr-3.5 pointer-events-none text-on-surface/30 group-focus-within:text-primary transition-colors">
+                      <div className="absolute inset-y-0 right-0 flex items-center pr-3.5 pointer-events-none text-on-surface/35 group-focus-within:text-primary transition-colors">
                         <LockIcon size={18} />
                       </div>
-                      <input 
-                        className="w-full bg-surface border border-outline/20 focus:border-primary focus:bg-surface rounded-xl py-3 pr-11 pl-11 text-on-surface font-bold placeholder-on-surface/20 shadow-xs focus:shadow-md transition-all outline-none text-sm"
-                        id="password" 
-                        type={showPassword ? "text" : "password"} 
+                      <input
+                        className="w-full bg-surface border border-outline/20 focus:border-primary focus:bg-surface rounded-xl py-3 pr-11 pl-11 text-on-surface font-bold placeholder-on-surface/25 shadow-xs focus:shadow-md transition-all outline-none text-sm"
+                        id="password"
+                        type={showPassword ? 'text' : 'password'}
                         placeholder="••••••••"
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
                         required
                       />
-                      <button 
+                      <button
                         type="button"
                         onClick={() => setShowPassword(!showPassword)}
-                        className="absolute inset-y-0 left-0 flex items-center pl-3.5 cursor-pointer text-on-surface/30 hover:text-primary transition-colors"
-                        title={showPassword ? "إخفاء كلمة المرور" : "إظهار كلمة المرور"}
+                        className="absolute inset-y-0 left-0 flex items-center pl-3.5 cursor-pointer text-on-surface/35 hover:text-primary transition-colors"
+                        title={showPassword ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
                       >
                         {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
                       </button>
@@ -889,26 +1098,26 @@ export default function Login({ onRoleLogin }: LoginProps) {
 
                   {!isLogin && (
                     <div className="space-y-1 text-right animate-in fade-in">
-                      <label className="block text-[10px] font-black text-on-surface/50 uppercase tracking-wider mr-1" htmlFor="confirmPassword">
+                      <label className="block text-[11px] font-black text-on-surface/60 mr-1" htmlFor="confirmPassword">
                         تأكيد كلمة المرور
                       </label>
                       <div className="relative group">
-                        <div className="absolute inset-y-0 right-0 flex items-center pr-3.5 pointer-events-none text-on-surface/30 group-focus-within:text-primary transition-colors">
+                        <div className="absolute inset-y-0 right-0 flex items-center pr-3.5 pointer-events-none text-on-surface/35 group-focus-within:text-primary transition-colors">
                           <ShieldCheck size={18} />
                         </div>
-                        <input 
-                          className="w-full bg-surface border border-outline/20 focus:border-primary focus:bg-surface rounded-xl py-3 pr-11 pl-11 text-on-surface font-bold placeholder-on-surface/20 shadow-xs focus:shadow-md transition-all outline-none text-sm"
-                          id="confirmPassword" 
-                          type={showConfirmPassword ? "text" : "password"} 
+                        <input
+                          className="w-full bg-surface border border-outline/20 focus:border-primary focus:bg-surface rounded-xl py-3 pr-11 pl-11 text-on-surface font-bold placeholder-on-surface/25 shadow-xs focus:shadow-md transition-all outline-none text-sm"
+                          id="confirmPassword"
+                          type={showConfirmPassword ? 'text' : 'password'}
                           placeholder="••••••••"
                           value={confirmPassword}
                           onChange={(e) => setConfirmPassword(e.target.value)}
                           required
                         />
-                        <button 
+                        <button
                           type="button"
                           onClick={() => setShowConfirmPassword(!showConfirmPassword)}
-                          className="absolute inset-y-0 left-0 flex items-center pl-3.5 cursor-pointer text-on-surface/30 hover:text-primary transition-colors"
+                          className="absolute inset-y-0 left-0 flex items-center pl-3.5 cursor-pointer text-on-surface/35 hover:text-primary transition-colors"
                         >
                           {showConfirmPassword ? <EyeOff size={18} /> : <Eye size={18} />}
                         </button>
@@ -917,15 +1126,15 @@ export default function Login({ onRoleLogin }: LoginProps) {
                   )}
 
                   {linkingMessage && (
-                    <div className="bg-primary/10 text-primary text-[10px] font-black p-2.5 rounded-xl text-center border border-primary/20 flex items-center gap-2 justify-center">
+                    <div className="bg-primary/10 text-primary text-[11px] font-black p-2.5 rounded-xl text-center border border-primary/20 flex items-center gap-2 justify-center">
                       <Globe size={14} />
                       <span>{linkingMessage}</span>
                     </div>
                   )}
 
-                  <button 
+                  <button
                     disabled={loading}
-                    className="w-full bg-primary hover:bg-primary-container text-on-primary font-black py-3.5 rounded-xl shadow-md transform active:scale-95 transition-all flex items-center justify-center gap-2 text-sm disabled:opacity-50 disabled:active:scale-100 mt-2" 
+                    className="w-full bg-primary hover:bg-primary-container text-on-primary font-black py-3.5 rounded-xl shadow-md active:scale-95 transition-all flex items-center justify-center gap-2 text-sm disabled:opacity-50 mt-2"
                     type="submit"
                   >
                     <span>{loading ? 'جاري التحقق والتوجيه...' : (isLogin ? 'تسجيل الدخول والتوجيه الآلي' : 'إنشاء الحساب')}</span>
@@ -933,7 +1142,7 @@ export default function Login({ onRoleLogin }: LoginProps) {
                   </button>
 
                   <div className="text-center pt-1.5 flex flex-col gap-1 items-center">
-                    <Link 
+                    <Link
                       to={ROUTES.SIGNUP}
                       className="text-xs font-black text-primary hover:underline transition-colors flex items-center gap-1.5 py-1"
                     >
@@ -943,12 +1152,12 @@ export default function Login({ onRoleLogin }: LoginProps) {
                   </div>
 
                   <div className="relative flex items-center justify-center py-1">
-                    <div className="absolute inset-0 flex items-center"><div className="w-full border-t border-outline/10"></div></div>
-                    <span className="relative px-3 bg-surface-container-low text-[9px] font-black text-on-surface/40 uppercase tracking-widest">أو عبر الحساب المعتمد</span>
+                    <div className="absolute inset-0 flex items-center"><div className="w-full border-t border-outline/15"></div></div>
+                    <span className="relative px-3 bg-surface-container-low text-[10px] font-black text-on-surface/45">أو عبر الحساب المعتمد</span>
                   </div>
 
                   <div className="grid grid-cols-2 gap-2.5">
-                    <button 
+                    <button
                       type="button"
                       onClick={() => handleGoogleLogin(false)}
                       disabled={loading}
@@ -958,7 +1167,7 @@ export default function Login({ onRoleLogin }: LoginProps) {
                       <span>Google</span>
                     </button>
 
-                    <button 
+                    <button
                       type="button"
                       onClick={() => handleFacebookLogin(false)}
                       disabled={loading}
@@ -973,107 +1182,179 @@ export default function Login({ onRoleLogin }: LoginProps) {
             </div>
           )}
 
-          {/* TAB 2: TEACHER CODE LOGIN (STRICT FUNCTIONAL CODE VERIFICATION) */}
+          {/* TAB 2: VERIFIED TEACHER CODE LOGIN + FIREBASE AUTH */}
           {loginTab === 'teacher' && (
             <div className="space-y-4 animate-in fade-in duration-200">
-              <div className="bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800/60 p-3.5 rounded-2xl text-right">
+              <div className="bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800/60 p-3.5 rounded-xl text-right">
                 <div className="flex items-center gap-2 text-sky-800 dark:text-sky-300 font-black text-xs mb-1">
                   <GraduationCap size={18} />
-                  <span>دخول الأساتذة برقم التعريف الوظيفي المعتمد</span>
+                  <span>دخول الأساتذة الموثق بالرمز الوظيفي</span>
                 </div>
                 <p className="text-[11px] text-sky-900/80 dark:text-sky-200/80 leading-relaxed">
-                  أدخل رقم تعريفك الوظيفي (المسجل لدى إدارة المؤسسة) لحجز الحصص المخبرية والتجارب وتجهيز العتاد مباشرة في بوابتك.
+                  أدخل رقمك الوظيفي المسجل في مؤسستك للتحقق من هويتك، ثم سجّل الدخول بحسابك المعتمد لضمان حماية جلسة الأستاذ.
                 </p>
               </div>
 
-              <form onSubmit={(e) => handleTeacherCodeLogin(e)} className="space-y-3">
-                <div className="space-y-1 text-right">
-                  <label className="block text-[10px] font-black text-on-surface/50 uppercase tracking-wider mr-1" htmlFor="functional-code">
-                    رقم التعريف الوظيفي للأستاذ (Code Fonctionnel)
-                  </label>
-                  <div className="relative group">
-                    <div className="absolute inset-y-0 right-0 flex items-center pr-3.5 pointer-events-none text-on-surface/30 group-focus-within:text-sky-600 transition-colors">
-                      <KeyRound size={18} />
+              {!verifiedClaim ? (
+                <form onSubmit={handleVerifyTeacherCode} className="space-y-3">
+                  <div className="space-y-1 text-right">
+                    <label className="block text-[11px] font-black text-on-surface/60 mr-1" htmlFor="functional-code">
+                      رقم التعريف الوظيفي للأستاذ (Code Fonctionnel)
+                    </label>
+                    <div className="relative group">
+                      <div className="absolute inset-y-0 right-0 flex items-center pr-3.5 pointer-events-none text-on-surface/35 group-focus-within:text-sky-600 transition-colors">
+                        <KeyRound size={18} />
+                      </div>
+                      <input
+                        className="w-full bg-surface border border-outline/20 focus:border-sky-500 focus:bg-surface rounded-xl py-3 pr-11 pl-4 text-on-surface font-bold placeholder-on-surface/25 shadow-xs focus:shadow-md transition-all outline-none text-sm font-mono dir-ltr text-right"
+                        id="functional-code"
+                        type="text"
+                        placeholder="2024-PHYS-01"
+                        value={functionalCode}
+                        onChange={(e) => setFunctionalCode(e.target.value)}
+                        required
+                      />
                     </div>
-                    <input 
-                      className="w-full bg-surface border border-outline/20 focus:border-sky-500 focus:bg-surface rounded-xl py-3 pr-11 pl-4 text-on-surface font-bold placeholder-on-surface/20 shadow-xs focus:shadow-md transition-all outline-none text-sm dir-rtl"
-                      id="functional-code" 
-                      type="text" 
-                      placeholder="مثال: 2024-PHYS-01"
-                      value={functionalCode}
-                      onChange={(e) => setFunctionalCode(e.target.value)}
-                      required
-                    />
                   </div>
-                </div>
 
-                <button 
-                  disabled={loading}
-                  className="w-full bg-sky-600 hover:bg-sky-700 text-white font-black py-3.5 rounded-xl shadow-md transform active:scale-95 transition-all flex items-center justify-center gap-2 text-sm disabled:opacity-50" 
-                  type="submit"
-                >
-                  <GraduationCap size={18} />
-                  <span>{loading ? 'جاري التحقق من الرمز...' : 'دخول إلى فضاء الأستاذ'}</span>
-                  <ArrowLeft size={16} />
-                </button>
-              </form>
-
-              {/* Quick Select & Verification from Registered Teachers List */}
-              <div className="space-y-2 pt-1 text-right">
-                <div className="flex items-center justify-between px-1">
-                  <span className="text-[11px] font-bold text-on-surface/70">قائمة الأساتذة المسجلين بالمؤسسة:</span>
-                  <span className="text-[10px] text-sky-600 font-bold font-mono">({filteredTeachers.length} أستاذ)</span>
-                </div>
-
-                {teachersList.length > 3 && (
-                  <div className="relative">
-                    <Search size={14} className="absolute right-3 top-2.5 text-on-surface/30" />
-                    <input 
-                      type="text"
-                      placeholder="بحث باسم الأستاذ أو المادة..."
-                      value={teacherSearchQuery}
-                      onChange={(e) => setTeacherSearchQuery(e.target.value)}
-                      className="w-full bg-surface border border-outline/10 rounded-xl py-1.5 pr-8 pl-3 text-xs outline-none focus:border-sky-500"
-                    />
-                  </div>
-                )}
-
-                <div className="max-h-48 overflow-y-auto space-y-1.5 p-0.5 no-scrollbar">
-                  {teachersLoading ? (
-                    <p className="text-center text-xs text-on-surface/50 py-3">جاري جلب قائمة الأساتذة...</p>
-                  ) : filteredTeachers.length === 0 ? (
-                    <p className="text-center text-xs text-on-surface/50 py-3">لا يوجد أستاذ يطابق البحث</p>
-                  ) : (
-                    filteredTeachers.map((t) => (
+                  <button
+                    disabled={loading}
+                    className="w-full bg-sky-600 hover:bg-sky-700 text-white font-black py-3.5 rounded-xl shadow-md active:scale-95 transition-all flex items-center justify-center gap-2 text-sm disabled:opacity-50"
+                    type="submit"
+                  >
+                    <GraduationCap size={18} />
+                    <span>{loading ? 'جاري التحقق من الرمز...' : 'التحقق من الرمز الوظيفي'}</span>
+                    <ArrowLeft size={16} />
+                  </button>
+                </form>
+              ) : (
+                <div className="space-y-3.5 animate-in fade-in duration-200">
+                  {/* Verified Teacher Identity Card */}
+                  <div className="p-3.5 rounded-xl bg-surface border border-sky-300 dark:border-sky-700/60 shadow-xs space-y-2 text-right">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-sm font-black text-primary truncate">{verifiedClaim.name}</p>
+                        <p className="text-[11px] text-on-surface/70 flex items-center gap-1.5 mt-0.5">
+                          <BookOpen size={12} className="text-sky-600 shrink-0" />
+                          <span>{verifiedClaim.subject || 'أستاذ مادة علمية'}</span>
+                          {verifiedClaim.rank ? <span>• {verifiedClaim.rank}</span> : null}
+                        </p>
+                        {verifiedClaim.institution && (
+                          <p className="text-[11px] text-on-surface/65 flex items-center gap-1.5 mt-0.5">
+                            <Building2 size={12} className="text-primary/70 shrink-0" />
+                            <span className="truncate">{verifiedClaim.institution}</span>
+                          </p>
+                        )}
+                      </div>
                       <button
-                        key={t.id}
                         type="button"
                         onClick={() => {
-                          setFunctionalCode(t.functionalCode || t.id);
-                          handleTeacherCodeLogin(undefined, t.functionalCode || t.id);
+                          setVerifiedClaim(null);
+                          setError('');
+                          setSuccessInfo(null);
                         }}
-                        className="w-full text-start p-2.5 bg-surface hover:bg-sky-50 dark:hover:bg-sky-950/40 rounded-xl border border-outline/10 hover:border-sky-300 transition-all flex items-center justify-between group"
+                        className="shrink-0 whitespace-nowrap px-2.5 py-1 rounded-lg bg-surface-container hover:bg-surface-container-high text-[11px] font-bold text-on-surface/75 flex items-center gap-1"
                       >
-                        <div className="flex items-center gap-2.5">
-                          <div className="w-7 h-7 rounded-lg bg-sky-100 dark:bg-sky-900/40 text-sky-700 dark:text-sky-300 flex items-center justify-center font-black text-xs shrink-0">
-                            {t.name.slice(0, 1) || 'أ'}
-                          </div>
-                          <div>
-                            <p className="text-xs font-bold group-hover:text-sky-700 dark:group-hover:text-sky-300 transition-colors leading-tight">{t.name}</p>
-                            <p className="text-[10px] text-on-surface/60">{t.subject} • الرمز: <span className="font-mono text-sky-600 font-bold">{t.functionalCode}</span></p>
-                          </div>
-                        </div>
-                        <ChevronRight size={14} className="rotate-180 text-on-surface/30 group-hover:text-sky-600 group-hover:-translate-x-1 transition-all" />
+                        <RotateCcw size={12} />
+                        <span>تغيير الرمز</span>
                       </button>
-                    ))
-                  )}
+                    </div>
+                    <div className="pt-1.5 border-t border-outline/10 flex items-center justify-between text-[10px] font-bold">
+                      <span className="font-mono text-sky-700 dark:text-sky-300">{verifiedClaim.functionalCode}</span>
+                      <span className="text-emerald-700 dark:text-emerald-300">
+                        {verifiedClaim.claimedUid
+                          ? `مرتبط بحساب: ${verifiedClaim.claimedEmailHint || 'حساب مؤكد'}`
+                          : 'جاهز للربط بأمان للمرة الأولى'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Google Auth Verification */}
+                  <button
+                    type="button"
+                    onClick={handleTeacherGoogleVerify}
+                    disabled={loading}
+                    className="w-full bg-surface border border-outline/20 hover:border-sky-500 text-on-surface font-black py-3 rounded-xl transition-all flex items-center justify-center gap-2 shadow-xs hover:shadow-sm active:scale-95 text-xs disabled:opacity-50"
+                  >
+                    <img src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/auth/google.svg" className="w-4 h-4" alt="Google" />
+                    <span>المتابعة بحساب Google الآمن</span>
+                  </button>
+
+                  <div className="relative flex items-center justify-center">
+                    <div className="absolute inset-0 flex items-center"><div className="w-full border-t border-outline/15"></div></div>
+                    <span className="relative px-3 bg-surface-container-low text-[10px] font-black text-on-surface/45">أو عبر البريد الإلكتروني</span>
+                  </div>
+
+                  {/* Email/Password Verification */}
+                  <form onSubmit={handleTeacherEmailVerify} className="space-y-2.5">
+                    {!verifiedClaim.claimedUid && (
+                      <div className="grid grid-cols-2 gap-1.5 p-1 bg-surface rounded-lg border border-outline/15">
+                        <button
+                          type="button"
+                          onClick={() => setTeacherAuthMode('signin')}
+                          className={cn(
+                            'py-1.5 rounded-md text-[11px] font-bold transition-colors',
+                            teacherAuthMode === 'signin' ? 'bg-sky-600 text-white' : 'text-on-surface/70'
+                          )}
+                        >
+                          لديّ حساب مسجل
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setTeacherAuthMode('signup')}
+                          className={cn(
+                            'py-1.5 rounded-md text-[11px] font-bold transition-colors',
+                            teacherAuthMode === 'signup' ? 'bg-sky-600 text-white' : 'text-on-surface/70'
+                          )}
+                        >
+                          تفعيل ربط أول مرة
+                        </button>
+                      </div>
+                    )}
+
+                    <input
+                      type="email"
+                      required
+                      placeholder="البريد الإلكتروني للأستاذ"
+                      value={teacherEmail}
+                      onChange={(e) => setTeacherEmail(e.target.value)}
+                      className="w-full bg-surface border border-outline/20 focus:border-sky-500 rounded-xl py-2.5 px-3.5 text-on-surface font-bold text-xs outline-none dir-ltr text-right"
+                    />
+
+                    <div className="relative">
+                      <input
+                        type={showTeacherPassword ? 'text' : 'password'}
+                        required
+                        placeholder="كلمة المرور"
+                        value={teacherPassword}
+                        onChange={(e) => setTeacherPassword(e.target.value)}
+                        className="w-full bg-surface border border-outline/20 focus:border-sky-500 rounded-xl py-2.5 pr-3.5 pl-10 text-on-surface font-bold text-xs outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowTeacherPassword(!showTeacherPassword)}
+                        className="absolute inset-y-0 left-0 flex items-center pl-3 text-on-surface/40 hover:text-sky-600"
+                      >
+                        {showTeacherPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                      </button>
+                    </div>
+
+                    <button
+                      disabled={loading}
+                      type="submit"
+                      className="w-full bg-sky-600 hover:bg-sky-700 text-white font-black py-3 rounded-xl shadow-md active:scale-95 transition-all flex items-center justify-center gap-2 text-xs disabled:opacity-50"
+                    >
+                      <span>{loading ? 'جاري التوثيق...' : 'تأكيد الدخول إلى فضاء الأستاذ'}</span>
+                      <ArrowLeft size={15} />
+                    </button>
+                  </form>
                 </div>
-              </div>
+              )}
             </div>
           )}
 
           {/* Bottom Footer Links */}
-          <div className="mt-6 flex flex-wrap justify-center gap-x-5 gap-y-2 text-[10px] font-bold text-on-surface/50 border-t border-outline/10 pt-4 w-full">
+          <div className="mt-6 flex flex-wrap justify-center gap-x-5 gap-y-2 text-[10px] font-bold text-on-surface/55 border-t border-outline/15 pt-4 w-full">
             <Link className="hover:text-primary transition-colors underline decoration-primary/30 underline-offset-4" to="/privacy-policy">سياسة الخصوصية</Link>
             <Link className="hover:text-primary transition-colors underline decoration-primary/30 underline-offset-4" to="/terms-of-service">شروط الخدمة</Link>
             <Link className="hover:text-primary transition-colors underline decoration-primary/30 underline-offset-4" to="/data-deletion">حذف البيانات</Link>

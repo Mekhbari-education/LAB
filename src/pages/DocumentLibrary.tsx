@@ -1,23 +1,20 @@
 import React, { useState, useEffect } from 'react';
 import { useSchool } from '../context/SchoolContext';
-import { 
-  FileText, 
-  BookOpen, 
-  Scale, 
-  ShieldAlert, 
-  Search, 
-  Plus, 
-  Folder, 
-  MoreVertical, 
-  Download, 
-  Trash2, 
+import {
+  FileText,
+  BookOpen,
+  Scale,
+  ShieldAlert,
+  Search,
+  Plus,
+  Folder,
+  MoreVertical,
+  Download,
+  Trash2,
   Calendar,
-  Filter,
   FileUp,
   X,
-  ExternalLink,
   ChevronRight,
-  Info,
   Eye,
   UploadCloud,
   CheckCircle2
@@ -25,11 +22,12 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import { useNavigate } from 'react-router-dom';
 import { ROUTES } from '../config/routes';
-import { db, getUserCollection, handleFirestoreError, OperationType } from '../firebase';
+import { getUserCollection } from '../firebase';
 import { onSnapshot, query, addDoc, serverTimestamp, orderBy, deleteDoc, doc } from 'firebase/firestore';
 import { cn } from '../lib/utils';
 import { usePdfPreview } from '../context/PdfPreviewContext';
 import { saveFileWithResilientFallback, openOrDownloadFile } from '../lib/fileStorage';
+import { useFeedback } from '../context/FeedbackContext';
 
 
 interface UserDoc {
@@ -73,6 +71,7 @@ export default function DocumentLibrary() {
   const { schoolId } = useSchool();
   const navigate = useNavigate();
   const { openPdfPreview } = usePdfPreview();
+  const { notify, confirm } = useFeedback();
   const [userDocs, setUserDocs] = useState<UserDoc[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
@@ -99,7 +98,7 @@ export default function DocumentLibrary() {
       setLoading(false);
     });
     return () => unsub();
-  }, []);
+  }, [schoolId]);
 
   const handleAddDoc = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -129,19 +128,29 @@ export default function DocumentLibrary() {
       setIsModalOpen(false);
       setSelectedFile(null);
       setNewDoc({ title: '', category: 'أخرى', description: '', fileUrl: '', fileName: '' });
+      notify('تم حفظ الوثيقة بنجاح', 'success');
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'user_documents');
+      console.error('Error adding document:', err);
+      notify('تعذر حفظ الوثيقة، يرجى المحاولة لاحقاً.', 'error');
     } finally {
       setIsSaving(false);
     }
   };
 
   const handleDelete = async (id: string) => {
-    if (!confirm('هل أنت متأكد من حذف هذه الوثيقة؟')) return;
+    const confirmed = await confirm({
+      title: 'حذف الوثيقة',
+      message: 'هل أنت متأكد من حذف هذه الوثيقة؟',
+      confirmLabel: 'حذف',
+      tone: 'danger'
+    });
+    if (!confirmed) return;
     try {
       await deleteDoc(doc(getUserCollection(schoolId, 'user_documents'), id));
+      notify('تم حذف الوثيقة بنجاح', 'info');
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, 'user_documents');
+      console.error('Error deleting document:', err);
+      notify('تعذر حذف الوثيقة، يرجى المحاولة لاحقاً.', 'error');
     }
   };
 

@@ -1,11 +1,14 @@
-import React, { useState, useMemo, useEffect } from 'react';
-import { Map, Users, BookOpen, Calendar, History, Plus, FileText, Sparkles, LayoutGrid, Filter, Save, ArrowLeft, Loader2 } from 'lucide-react';
+import { useState, useMemo, useEffect } from 'react';
+import { Map, Users, Calendar, Plus, Sparkles, LayoutGrid, Filter, Save, ArrowLeft, Loader2 } from 'lucide-react';
 import { motion } from 'motion/react';
 import { useNavigate } from 'react-router-dom';
 import { auth, db } from '../firebase';
 import { ROUTES } from '../config/routes';
 import { doc, getDoc } from 'firebase/firestore';
 import { cn } from '../lib/utils';
+import { useFeedback } from '../context/FeedbackContext';
+import { useFirestoreCollection } from '../hooks/useFirestoreCollection';
+import { LabReservation } from '../lib/api/labSchedule';
 
 const MIDDLE_SCHOOL_GROUPS = [
   { level: 'السنة الأولى متوسط', branch: '', groups: [1, 2, 3] },
@@ -45,15 +48,21 @@ const HIGH_SCHOOL_GROUPS = [
 
 export default function EducationalMap() {
   const navigate = useNavigate();
+  const { notify } = useFeedback();
+  const { data: reservations } = useFirestoreCollection<LabReservation>('lab_schedule');
   const [loading, setLoading] = useState(true);
   const [cycle, setCycle] = useState<'متوسط' | 'ثانوي'>('ثانوي');
   const [filterLevel, setFilterLevel] = useState('');
   const [filterBranch, setFilterBranch] = useState('');
-  const [groupsData, setGroupsData] = useState<any[]>([]);
+  const [groupsData, setGroupsData] = useState<Array<{ level: string; branch: string; groups: number[] }>>([]);
 
   useEffect(() => {
     const fetchSettings = async () => {
-      if (!auth.currentUser) return;
+      if (!auth.currentUser) {
+        setGroupsData(HIGH_SCHOOL_GROUPS);
+        setLoading(false);
+        return;
+      }
       try {
         const docRef = doc(db, 'settings', auth.currentUser.uid);
         const docSnap = await getDoc(docRef);
@@ -83,13 +92,22 @@ export default function EducationalMap() {
 
   const stats = useMemo(() => {
     const totalGroups = groupsData.reduce((acc, item) => acc + item.groups.length, 0);
+    const activeReservations = reservations.filter((r) => r.status !== 'cancelled');
+    const activeLabs = new Set(activeReservations.map((r) => r.labName).filter(Boolean));
+    const scheduledGroups = new Set(
+      activeReservations.map((r) => (r.group || '').trim()).filter(Boolean)
+    );
+    const coveragePct =
+      totalGroups > 0
+        ? Math.min(100, Math.round(((scheduledGroups.size || activeReservations.length) / totalGroups) * 100))
+        : 0;
     return [
-      { label: 'إجمالي الأفواج', value: totalGroups.toString(), icon: Users, color: 'bg-primary/10' },
-      { label: 'مخابر مستغلة', value: '03', icon: Map, color: 'bg-primary/5' },
-      { label: 'حصص أسبوعية', value: '142', icon: Calendar, color: 'bg-surface-container-low' },
-      { label: 'معدل التغطية', value: '100%', icon: Sparkles, color: 'bg-secondary-container' },
+      { label: 'إجمالي الأفواج', value: String(totalGroups).padStart(2, '0'), icon: Users, color: 'bg-primary/10' },
+      { label: 'مخابر مستغلة', value: String(activeLabs.size).padStart(2, '0'), icon: Map, color: 'bg-primary/5' },
+      { label: 'حصص أسبوعية', value: String(activeReservations.length).padStart(2, '0'), icon: Calendar, color: 'bg-surface-container-low' },
+      { label: 'معدل التغطية', value: `${coveragePct}%`, icon: Sparkles, color: 'bg-secondary-container' },
     ];
-  }, [groupsData]);
+  }, [groupsData, reservations]);
 
   const availableBranches = useMemo(() => {
     if (cycle === 'متوسط') return [];
@@ -135,10 +153,10 @@ export default function EducationalMap() {
         educationalMap: groupsData,
         updatedAt: new Date().toISOString()
       }, { merge: true });
-      alert('تم حفظ الخريطة التربوية بنجاح');
+      notify('تم حفظ الخريطة التربوية بنجاح', 'success');
     } catch (error) {
       console.error('Error saving map:', error);
-      alert('حدث خطأ أثناء حفظ الخريطة');
+      notify('حدث خطأ أثناء حفظ الخريطة', 'error');
     } finally {
       setIsSaving(false);
     }
@@ -284,7 +302,7 @@ export default function EducationalMap() {
         </div>
 
         <div className="v7map-grid">
-          {filteredGroups.map((item, idx) => (
+          {filteredGroups.map((item) => (
             <div key={`${item.level}-${item.branch}`} className="v7map-card">
               <div className="mc-head">{getCleanLevel(item.level)}</div>
               {cycle === 'ثانوي' && <div className="mc-sub">{getCleanBranch(item.branch)}</div>}

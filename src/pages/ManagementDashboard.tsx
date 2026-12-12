@@ -3,8 +3,8 @@ import { useNavigate } from 'react-router-dom';
 import { ROUTES } from '../config/routes';
 import { useUserRole } from '../context/UserRoleContext';
 import { useSystemConfig } from '../context/SystemConfigContext';
-import { auth, isProjectOwner } from '../firebase';
-import { onAuthStateChanged } from 'firebase/auth';
+import { auth, authPersistenceReady, isProjectOwner } from '../firebase';
+import { attachAuthStateObserver } from '../utils/authPersistence';
 import {
   Settings,
   Database,
@@ -23,6 +23,9 @@ import {
   Archive,
   Sparkles,
   ShieldCheck,
+  CalendarDays,
+  Newspaper,
+  Landmark,
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import { cn } from '../lib/utils';
@@ -142,6 +145,27 @@ const MANAGEMENT_SECTIONS: ManagementSection[] = [
         path: ROUTES.PROFESSIONAL_EXAMS,
       },
       {
+        title: 'الرزنامة المدرسية والإدارية',
+        desc: 'المواعيد الرسمية للاختبارات، الامتحانات الوطنية، العطل المدرسية، والحركات التنقلية.',
+        icon: CalendarDays,
+        color: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+        path: ROUTES.SCHOOL_CALENDAR,
+      },
+      {
+        title: 'النشرة الرسمية',
+        desc: 'الأرشيف الشهري للنشرة الرسمية لوزارة التربية الوطنية (2003 – 2026) للمراسيم والمناشير.',
+        icon: Newspaper,
+        color: 'bg-teal-500/10 text-teal-700 dark:text-teal-300',
+        path: ROUTES.OFFICIAL_BULLETIN,
+      },
+      {
+        title: 'مديريات التربية',
+        desc: 'خريطة مديريات التربية للولايات الـ 58، مهامها وفق المرسوم 90-174، وتنظيم مصالحها.',
+        icon: Landmark,
+        color: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+        path: ROUTES.EDUCATION_DIRECTORATES,
+      },
+      {
         title: 'فضاء الموظف (وزارة التربية)',
         desc: 'المنصة الرقمية الرسمية لموظفي قطاع التربية الوطنية لمتابعة الوضعية الإدارية والمالية.',
         icon: Globe,
@@ -183,10 +207,13 @@ export default function ManagementDashboard() {
 
   useEffect(() => {
     setIsOwner(isProjectOwner(auth.currentUser));
-    const unsub = onAuthStateChanged(auth, (user) => {
-      setIsOwner(isProjectOwner(user));
-    });
-    return () => unsub();
+    return attachAuthStateObserver(
+      auth,
+      (user) => {
+        setIsOwner(isProjectOwner(user));
+      },
+      { persistenceReady: authPersistenceReady }
+    );
   }, []);
 
   const visibleSections = useMemo(() => {

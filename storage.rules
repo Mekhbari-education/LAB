@@ -8,7 +8,7 @@ service firebase.storage {
     function isAdmin() {
       return isSignedIn() && (
         request.auth.token.admin == true ||
-        (request.auth.token.email_verified == true && request.auth.token.email == 'faycalassoul@gmail.com') ||
+        (request.auth.token.email_verified == true && request.auth.token.email == 'lab.education.dz@gmail.com') ||
         firestore.exists(/databases/(default)/documents/admins/$(request.auth.uid))
       );
     }
@@ -33,6 +33,16 @@ service firebase.storage {
       allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
       allow write: if isSignedIn() && (request.auth.uid == userId || isAdmin()) &&
                    request.resource.size < 15 * 1024 * 1024;
+    }
+
+    // Official Ministry Bulletins archived under cloud wp-content/
+    match /wp-content/{allPaths=**} {
+      allow read: if isSignedIn();
+      allow create, update: if isAdmin() &&
+                            request.resource != null &&
+                            request.resource.size < 25 * 1024 * 1024 &&
+                            request.resource.contentType == 'application/pdf';
+      allow delete: if isAdmin();
     }
 
     // Default deny all other paths

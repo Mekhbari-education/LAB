@@ -1,12 +1,19 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
-import { logger } from '../services/loggingService';
-import { auth, db } from '../firebase';
-import { onAuthStateChanged } from 'firebase/auth';
-import { doc, getDoc, onSnapshot, setDoc, serverTimestamp } from 'firebase/firestore';
+import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
+import { auth, authPersistenceReady, db } from '../firebase';
+import { attachAuthStateObserver } from '../utils/authPersistence';
+import { doc, getDoc, onSnapshot, setDoc } from 'firebase/firestore';
 import { 
   findRegisteredSchool, 
   generateCanonicalSchoolId 
 } from '../services/schoolLinkingService';
+import {
+  getCurrentAcademicYear,
+  getCurrentFiscalYear,
+  isGenericLabRolePlaceholder,
+  resolveActiveAcademicYear,
+  resolveActiveFiscalYear,
+} from '../lib/utils';
+import { isAuthTransactionActive, waitForAuthTransaction } from '../utils/authSessionBootstrap';
 
 interface SchoolContextType {
   schoolId: string;
@@ -17,89 +24,148 @@ interface SchoolContextType {
   address: string;
   jobTitle: string;
   academicYear: string;
-  setAcademicYear: (year: string) => void;
+  academicYearMode: 'auto' | 'manual';
+  setAcademicYear: (year: string, mode?: 'auto' | 'manual') => void;
+  fiscalYear: string;
+  fiscalYearMode: 'auto' | 'manual';
+  setFiscalYear: (year: string, mode?: 'auto' | 'manual') => void;
   schoolLogo: string;
   setSchoolLogo: (logo: string) => void;
   educationLevel: 'CEM' | 'Lycée' | 'Autre';
   hasCompletedSchoolSetup: boolean;
   refreshSchoolData: () => Promise<void>;
   loading: boolean;
+  loadedUid: string | null;
 }
 
 const DEFAULT_SCHOOL_ID = 'school_001';
 const SCHOOL_ID_KEY = 'algeria_lab_school_id';
 
+function safeGetStorage(key: string): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeSetStorage(key: string, value: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Ignore QuotaExceededError or restricted storage SecurityError
+  }
+}
+
+function safeRemoveStorage(key: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // Ignore restricted storage errors
+  }
+}
+
 const SchoolContext = createContext<SchoolContextType | undefined>(undefined);
 
 export function SchoolProvider({ children }: { children: React.ReactNode }) {
   const [schoolId, setSchoolIdState] = useState<string>(() => {
-    if (typeof window !== 'undefined') {
-      const stored = localStorage.getItem(SCHOOL_ID_KEY);
-      if (stored && stored !== DEFAULT_SCHOOL_ID) return stored;
-    }
+    const stored = safeGetStorage(SCHOOL_ID_KEY);
+    if (stored && stored !== DEFAULT_SCHOOL_ID) return stored;
     return DEFAULT_SCHOOL_ID;
   });
 
   const [schoolName, setSchoolName] = useState(() => {
-    if (typeof window !== 'undefined') {
-      return localStorage.getItem('algeria_lab_school_name') || 'متوسطة قطاف الطاهر';
-    }
-    return 'متوسطة قطاف الطاهر';
+    return safeGetStorage('algeria_lab_school_name') || 'المؤسسة التعليمية';
   });
 
   const [directorate, setDirectorate] = useState(() => {
-    if (typeof window !== 'undefined') {
-      return localStorage.getItem('algeria_lab_directorate') || 'مديرية التربية لولاية بسكرة';
-    }
-    return 'مديرية التربية لولاية بسكرة';
+    return safeGetStorage('algeria_lab_directorate') || 'مديرية التربية';
   });
 
   const [commune, setCommune] = useState(() => {
-    if (typeof window !== 'undefined') {
-      return localStorage.getItem('algeria_lab_commune') || 'سيدي عقبة';
-    }
-    return 'سيدي عقبة';
+    return safeGetStorage('algeria_lab_commune') || '';
   });
 
-  const [address, setAddress] = useState('');
+  const [address] = useState('');
   const [jobTitle, setJobTitle] = useState(() => {
-    if (typeof window !== 'undefined') {
-      const stored = localStorage.getItem('algeria_lab_job_title') || localStorage.getItem('algeria_lab_statutory_grade');
-      if (stored && !stored.includes('مدير')) return stored;
+    try {
+      const profileRaw = safeGetStorage('current_user_profile');
+      const profileGrade = profileRaw ? (JSON.parse(profileRaw)?.grade || '') : '';
+      const candidates = [
+        profileGrade,
+        safeGetStorage('algeria_lab_grade_name'),
+        safeGetStorage('algeria_lab_job_title'),
+        safeGetStorage('algeria_lab_statutory_grade'),
+      ];
+      for (const candidate of candidates) {
+        const trimmed = (candidate || '').replace(/\s*\(في طريق الزوال\)\s*/g, '').trim();
+        if (
+          trimmed &&
+          !isGenericLabRolePlaceholder(trimmed) &&
+          (trimmed.includes('ملحق') || trimmed.includes('عون') || trimmed.includes('معاون') || trimmed.includes('مخبر'))
+        ) {
+          return trimmed;
+        }
+      }
+    } catch {
+      // fallback below
     }
     return 'ملحق بالمخابر';
   });
   const [educationLevel, setEducationLevel] = useState<'CEM' | 'Lycée' | 'Autre'>('CEM');
   const [hasCompletedSchoolSetup, setHasCompletedSchoolSetup] = useState<boolean>(true);
 
+  const [academicYearMode, setAcademicYearModeState] = useState<'auto' | 'manual'>(() => {
+    return safeGetStorage('algeria_lab_academic_year_mode') === 'manual' ? 'manual' : 'auto';
+  });
+
   const [academicYear, setAcademicYearState] = useState(() => {
-    if (typeof window !== 'undefined') {
-      return localStorage.getItem('algeria_lab_academic_year') || '2025/2026';
-    }
-    return '2025/2026';
+    return resolveActiveAcademicYear(
+      safeGetStorage('algeria_lab_academic_year'),
+      safeGetStorage('algeria_lab_academic_year_mode')
+    );
+  });
+
+  const [fiscalYearMode, setFiscalYearModeState] = useState<'auto' | 'manual'>(() => {
+    return safeGetStorage('algeria_lab_fiscal_year_mode') === 'manual' ? 'manual' : 'auto';
+  });
+
+  const [fiscalYear, setFiscalYearState] = useState(() => {
+    return resolveActiveFiscalYear(
+      safeGetStorage('algeria_lab_fiscal_year'),
+      safeGetStorage('algeria_lab_fiscal_year_mode')
+    );
   });
 
   const [schoolLogo, setSchoolLogoState] = useState(() => {
-    if (typeof window !== 'undefined') {
-      return localStorage.getItem('algeria_lab_school_logo') || '';
-    }
-    return '';
+    return safeGetStorage('algeria_lab_school_logo') || '';
   });
 
   const [loading, setLoading] = useState(true);
+  const [loadedUid, setLoadedUid] = useState<string | null>(null);
+  const [activeAuthUid, setActiveAuthUid] = useState<string | null>(() => auth.currentUser?.uid || null);
+  const schoolIdRef = useRef<string>(schoolId);
+  schoolIdRef.current = schoolId;
+  const loadedUidRef = useRef<string | null>(null);
+  const inFlightLoadRef = useRef<Map<string, Promise<void>>>(new Map());
 
-  const syncStateFromData = useCallback((data: any, resolvedId?: string) => {
+  const syncStateFromData = useCallback((data: any, resolvedId?: string, options?: { syncPersonalRank?: boolean }) => {
     if (!data) return;
-    if (resolvedId && resolvedId !== schoolId) {
+    if (resolvedId && resolvedId !== schoolIdRef.current) {
+      schoolIdRef.current = resolvedId;
       setSchoolIdState(resolvedId);
-      if (typeof window !== 'undefined') {
-        localStorage.setItem(SCHOOL_ID_KEY, resolvedId);
-      }
+      safeSetStorage(SCHOOL_ID_KEY, resolvedId);
     }
-    const sName = data.schoolName || data.name || data.school || 'متوسطة قطاف الطاهر';
-    const dName = data.directorateName || data.directorate || 'مديرية التربية لولاية بسكرة';
-    const aYear = data.academicYear || data.schoolYear || '2025/2026';
-    const cName = data.communeName || data.commune || 'سيدي عقبة';
+    const sName = data.schoolName || data.name || data.school || 'المؤسسة التعليمية';
+    const dName = data.directorateName || data.directorate || 'مديرية التربية';
+    const aMode: 'auto' | 'manual' = data.academicYearMode === 'manual' ? 'manual' : 'auto';
+    const aYear = resolveActiveAcademicYear(data.academicYear || data.schoolYear, aMode);
+    const fMode: 'auto' | 'manual' = data.fiscalYearMode === 'manual' ? 'manual' : 'auto';
+    const fYear = resolveActiveFiscalYear(data.fiscalYear, fMode);
+    const cName = data.communeName || data.commune || '';
     const logoUrl = data.schoolLogo || data.logoUrl || data.institutionLogo || '';
     const edLevel =
       data.educationLevel ||
@@ -109,19 +175,21 @@ export function SchoolProvider({ children }: { children: React.ReactNode }) {
     setSchoolName(sName);
     setDirectorate(dName);
     setCommune(cName);
-    const jTitle = (data.jobTitle || data.grade || '').trim();
-    if (
-      jTitle &&
-      !jTitle.includes('مدير المؤسسة') &&
-      !jTitle.includes('مسؤول / ملحق') &&
-      !jTitle.includes('المسؤول / ملحق')
-    ) {
-      setJobTitle(jTitle);
-      if (typeof window !== 'undefined') {
-        localStorage.setItem('algeria_lab_job_title', jTitle);
+    if (options?.syncPersonalRank !== false) {
+      const jTitle = (data.jobTitle || data.grade || '').replace(/\s*\(في طريق الزوال\)\s*/g, '').trim();
+      if (
+        jTitle &&
+        !isGenericLabRolePlaceholder(jTitle) &&
+        (jTitle.includes('ملحق') || jTitle.includes('عون') || jTitle.includes('معاون') || jTitle.includes('مخبر'))
+      ) {
+        setJobTitle(jTitle);
+        safeSetStorage('algeria_lab_job_title', jTitle);
       }
     }
+    setAcademicYearModeState(aMode);
     setAcademicYearState(aYear);
+    setFiscalYearModeState(fMode);
+    setFiscalYearState(fYear);
     setSchoolLogoState(logoUrl);
     setEducationLevel(edLevel);
 
@@ -129,26 +197,38 @@ export function SchoolProvider({ children }: { children: React.ReactNode }) {
       setHasCompletedSchoolSetup(Boolean(data.hasCompletedSchoolSetup));
     }
 
-    if (typeof window !== 'undefined') {
-      localStorage.setItem('algeria_lab_school_name', sName);
-      localStorage.setItem('algeria_lab_directorate', dName);
-      localStorage.setItem('algeria_lab_academic_year', aYear);
-      if (cName) localStorage.setItem('algeria_lab_commune', cName);
-      if (logoUrl) {
-        localStorage.setItem('algeria_lab_school_logo', logoUrl);
-      } else {
-        localStorage.removeItem('algeria_lab_school_logo');
-      }
+    safeSetStorage('algeria_lab_school_name', sName);
+    safeSetStorage('algeria_lab_directorate', dName);
+    safeSetStorage('algeria_lab_academic_year', aYear);
+    safeSetStorage('algeria_lab_academic_year_mode', aMode);
+    safeSetStorage('algeria_lab_fiscal_year', fYear);
+    safeSetStorage('algeria_lab_fiscal_year_mode', fMode);
+    if (cName) safeSetStorage('algeria_lab_commune', cName);
+    if (logoUrl) {
+      safeSetStorage('algeria_lab_school_logo', logoUrl);
+    } else {
+      safeRemoveStorage('algeria_lab_school_logo');
     }
-  }, [schoolId]);
+  }, []);
 
-  const loadSchoolData = useCallback(async (user: any) => {
+  const loadSchoolData = useCallback((user: any, force: boolean = false): Promise<void> => {
     if (!user) {
+      loadedUidRef.current = null;
+      setLoadedUid(null);
       setLoading(false);
-      return;
+      return Promise.resolve();
     }
 
-    try {
+    const uid = user.uid as string;
+    if (!force && inFlightLoadRef.current.has(uid)) {
+      return inFlightLoadRef.current.get(uid)!;
+    }
+
+    const loadPromise = (async () => {
+      if (loadedUidRef.current !== uid) {
+        setLoading(true);
+      }
+      try {
       // 1. Fetch user document to read schoolId or institution info
       let userData: any = null;
       try {
@@ -162,7 +242,7 @@ export function SchoolProvider({ children }: { children: React.ReactNode }) {
       let targetSchoolId = userData?.schoolId;
       const userInstitution = userData?.institution || userData?.schoolName;
       const userWilaya = userData?.wilaya;
-      const isDirector = userData?.role === 'director' || user.email?.includes('cemguettaftaher') || user.email === 'faycalassoul@gmail.com';
+      const isDirector = userData?.role === 'director' || user.email === 'lab.education.dz@gmail.com';
 
       // 2. If schoolId is not set or equals user.uid, try automatic linking by name and wilaya
       if ((!targetSchoolId || targetSchoolId === user.uid) && userInstitution && userWilaya) {
@@ -181,19 +261,12 @@ export function SchoolProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
-      // Fallback for Director sample cemguettaftaher@gmail.com
-      if (!targetSchoolId && (user.email === 'cemguettaftaher@gmail.com' || (userInstitution && userInstitution.includes('قطاف')))) {
-        targetSchoolId = generateCanonicalSchoolId('متوسطة قطاف الطاهر', '07 - بسكرة');
-      }
-
       if (!targetSchoolId) {
         targetSchoolId = user.uid;
       }
 
       setSchoolIdState(targetSchoolId);
-      if (typeof window !== 'undefined') {
-        localStorage.setItem(SCHOOL_ID_KEY, targetSchoolId);
-      }
+      safeSetStorage(SCHOOL_ID_KEY, targetSchoolId);
 
       // Check if setup is completed for this user/school
       if (userData?.hasCompletedSchoolSetup !== undefined) {
@@ -214,7 +287,7 @@ export function SchoolProvider({ children }: { children: React.ReactNode }) {
       try {
         const regSnap = await getDoc(doc(db, 'registered_schools', targetSchoolId));
         if (regSnap.exists()) {
-          syncStateFromData(regSnap.data(), targetSchoolId);
+          syncStateFromData(regSnap.data(), targetSchoolId, { syncPersonalRank: false });
           loaded = true;
         }
       } catch (rErr) {
@@ -225,7 +298,7 @@ export function SchoolProvider({ children }: { children: React.ReactNode }) {
         try {
           const settingsSnap = await getDoc(doc(db, 'settings', targetSchoolId));
           if (settingsSnap.exists()) {
-            syncStateFromData(settingsSnap.data(), targetSchoolId);
+            syncStateFromData(settingsSnap.data(), targetSchoolId, { syncPersonalRank: targetSchoolId === user.uid });
             loaded = true;
           }
         } catch (sErr) {
@@ -236,148 +309,223 @@ export function SchoolProvider({ children }: { children: React.ReactNode }) {
       // Always hydrate user's personal rank & cycle from settings/{uid} and users/{uid}
       try {
         const userSettingsSnap = await getDoc(doc(db, 'settings', user.uid));
+        const userGradeClean = String(userData?.grade || '').replace(/\s*\(في طريق الزوال\)\s*/g, '').trim();
+        const isUserGradeLab =
+          Boolean(userGradeClean) &&
+          !isGenericLabRolePlaceholder(userGradeClean) &&
+          (userGradeClean.includes('ملحق') || userGradeClean.includes('عون') || userGradeClean.includes('معاون') || userGradeClean.includes('مخبر'));
+
         if (userSettingsSnap.exists()) {
           const uSettings = userSettingsSnap.data();
           if (!loaded) {
-            syncStateFromData(uSettings, targetSchoolId);
-          } else {
-            const personalRank = (uSettings.jobTitle || userData?.grade || '').trim();
-            if (
-              personalRank &&
-              !personalRank.includes('مدير المؤسسة') &&
-              !personalRank.includes('مسؤول / ملحق') &&
-              !personalRank.includes('المسؤول / ملحق')
-            ) {
-              setJobTitle(personalRank);
-              if (typeof window !== 'undefined') {
-                localStorage.setItem('algeria_lab_job_title', personalRank);
-              }
-            }
-            const personalCycle = (uSettings.cycle || userData?.educationLevel || '').trim();
-            if (personalCycle) {
-              const mappedLevel: 'CEM' | 'Lycée' | 'Autre' =
-                personalCycle === 'CEM' || personalCycle.includes('متوسط')
-                  ? 'CEM'
-                  : personalCycle === 'Lycée' || personalCycle.includes('ثانوي')
-                  ? 'Lycée'
-                  : 'Autre';
-              setEducationLevel(mappedLevel);
-              if (typeof window !== 'undefined') {
-                localStorage.setItem('algeria_lab_education_level', personalCycle);
-              }
-            }
+            syncStateFromData(uSettings, targetSchoolId, { syncPersonalRank: true });
           }
-        } else if (userData?.grade) {
-          const userGrade = String(userData.grade).trim();
-          if (userGrade && !userGrade.includes('مسؤول / ملحق') && !userGrade.includes('المسؤول / ملحق')) {
-            setJobTitle(userGrade);
-            if (typeof window !== 'undefined') {
-              localStorage.setItem('algeria_lab_job_title', userGrade);
-            }
+          const settingsJobClean = String(uSettings.jobTitle || '').replace(/\s*\(في طريق الزوال\)\s*/g, '').trim();
+          const personalRank = (isUserGradeLab ? userGradeClean : '') || settingsJobClean;
+          if (
+            personalRank &&
+            !isGenericLabRolePlaceholder(personalRank) &&
+            (personalRank.includes('ملحق') || personalRank.includes('عون') || personalRank.includes('معاون') || personalRank.includes('مخبر'))
+          ) {
+            setJobTitle(personalRank);
+            safeSetStorage('algeria_lab_job_title', personalRank);
           }
+          const personalCycle = (uSettings.cycle || userData?.educationLevel || '').trim();
+          if (personalCycle) {
+            const mappedLevel: 'CEM' | 'Lycée' | 'Autre' =
+              personalCycle === 'CEM' || personalCycle.includes('متوسط')
+                ? 'CEM'
+                : personalCycle === 'Lycée' || personalCycle.includes('ثانوي')
+                ? 'Lycée'
+                : 'Autre';
+            setEducationLevel(mappedLevel);
+            safeSetStorage('algeria_lab_education_level', personalCycle);
+          }
+        } else if (isUserGradeLab) {
+          setJobTitle(userGradeClean);
+          safeSetStorage('algeria_lab_job_title', userGradeClean);
         }
       } catch (usErr) {
         console.warn('Notice reading user settings doc:', usErr);
       }
+      if (auth.currentUser && auth.currentUser.uid !== uid) return;
+
+      loadedUidRef.current = uid;
+      setLoadedUid(uid);
     } catch (err) {
       console.warn('Non-fatal notice in loadSchoolData:', err);
+      if (auth.currentUser?.uid === uid) {
+        loadedUidRef.current = uid;
+        setLoadedUid(uid);
+      }
     } finally {
-      setLoading(false);
+      inFlightLoadRef.current.delete(uid);
+      if (!auth.currentUser || auth.currentUser.uid === uid) {
+        setLoading(false);
+      }
     }
+    })();
+
+    inFlightLoadRef.current.set(uid, loadPromise);
+    return loadPromise;
   }, [syncStateFromData]);
 
   useEffect(() => {
-    let unsubSnapshot: (() => void) | null = null;
-
-    const unsubscribe = onAuthStateChanged(auth, async (user) => {
-      if (unsubSnapshot) {
-        unsubSnapshot();
-        unsubSnapshot = null;
-      }
-
-      if (user) {
-        await loadSchoolData(user);
-
-        // Listen for live changes to the active school's settings
-        const activeId = localStorage.getItem(SCHOOL_ID_KEY) || user.uid;
-        try {
-          unsubSnapshot = onSnapshot(doc(db, 'settings', activeId), (snap) => {
-            if (snap.exists()) {
-              syncStateFromData(snap.data(), activeId);
-            }
-          }, (err) => {
-            console.warn('Settings snapshot notice:', err);
-          });
-        } catch (e) {
-          console.warn('Settings snapshot listener warning:', e);
+    return attachAuthStateObserver(
+      auth,
+      async (user) => {
+        if (user) {
+          setActiveAuthUid(user.uid);
+          if (loadedUidRef.current !== user.uid) {
+            setLoading(true);
+          }
+          await waitForAuthTransaction();
+          if (auth.currentUser?.uid !== user.uid) {
+            return;
+          }
+          await loadSchoolData(user);
+        } else {
+          setActiveAuthUid(null);
+          loadedUidRef.current = null;
+          setLoadedUid(null);
+          schoolIdRef.current = DEFAULT_SCHOOL_ID;
+          setSchoolIdState(DEFAULT_SCHOOL_ID);
+          setSchoolName('المؤسسة التعليمية');
+          setDirectorate('مديرية التربية');
+          setCommune('');
+          setJobTitle('ملحق بالمخابر');
+          setEducationLevel('CEM');
+          setHasCompletedSchoolSetup(true);
+          setSchoolLogoState('');
+          setLoading(false);
         }
-      } else {
-        setLoading(false);
-      }
-    });
-
-    return () => {
-      if (unsubSnapshot) unsubSnapshot();
-      unsubscribe();
-    };
-  }, [loadSchoolData, syncStateFromData]);
+      },
+      { persistenceReady: authPersistenceReady }
+    );
+  }, [loadSchoolData]);
 
   useEffect(() => {
-    const handleSchoolChanged = () => {
-      if (auth.currentUser) {
-        loadSchoolData(auth.currentUser);
+    if (!activeAuthUid || !schoolId || schoolId === DEFAULT_SCHOOL_ID) return;
+    const isPersonalSettings = schoolId === activeAuthUid;
+    const unsubSnapshot = onSnapshot(
+      doc(db, 'settings', schoolId),
+      (snap) => {
+        if (snap.exists()) {
+          syncStateFromData(snap.data(), schoolId, { syncPersonalRank: isPersonalSettings });
+        }
+      },
+      (err) => {
+        console.warn('Settings snapshot notice:', err);
       }
+    );
+    return () => unsubSnapshot();
+  }, [activeAuthUid, schoolId, syncStateFromData]);
+
+  useEffect(() => {
+    const syncLocalFallback = () => {
+      if (typeof window === 'undefined') return;
+      try {
+        const profileRaw = localStorage.getItem('current_user_profile');
+        const profileGrade = profileRaw ? (JSON.parse(profileRaw)?.grade || '') : '';
+        const candidate = (profileGrade || localStorage.getItem('algeria_lab_job_title') || localStorage.getItem('algeria_lab_grade_name') || '')
+          .replace(/\s*\(في طريق الزوال\)\s*/g, '')
+          .trim();
+        if (
+          candidate &&
+          !isGenericLabRolePlaceholder(candidate) &&
+          (candidate.includes('ملحق') || candidate.includes('عون') || candidate.includes('معاون') || candidate.includes('مخبر'))
+        ) {
+          setJobTitle(candidate);
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    const handleSchoolChanged = () => {
+      syncLocalFallback();
+      if (auth.currentUser && !isAuthTransactionActive()) {
+        loadSchoolData(auth.currentUser, true);
+      }
+    };
+
+    const handleRoleChanged = () => {
+      syncLocalFallback();
     };
 
     window.addEventListener('school_changed', handleSchoolChanged);
-    window.addEventListener('storage', handleSchoolChanged);
+    window.addEventListener('role_changed', handleRoleChanged);
     return () => {
       window.removeEventListener('school_changed', handleSchoolChanged);
-      window.removeEventListener('storage', handleSchoolChanged);
+      window.removeEventListener('role_changed', handleRoleChanged);
     };
   }, [loadSchoolData]);
 
   const setSchoolId = (id: string) => {
     setSchoolIdState(id);
-    if (typeof window !== 'undefined') {
-      localStorage.setItem(SCHOOL_ID_KEY, id);
-    }
+    safeSetStorage(SCHOOL_ID_KEY, id);
   };
 
-  const setAcademicYear = (year: string) => {
-    const cleanYear = year.trim();
+  const setAcademicYear = (year: string, mode?: 'auto' | 'manual') => {
+    const autoYear = getCurrentAcademicYear();
+    const resolvedMode: 'auto' | 'manual' =
+      mode ?? (!year.trim() || year.trim() === autoYear ? 'auto' : 'manual');
+    const cleanYear = resolvedMode === 'auto' ? autoYear : (year.trim() || autoYear);
+    setAcademicYearModeState(resolvedMode);
     setAcademicYearState(cleanYear);
     if (typeof window !== 'undefined') {
-      localStorage.setItem('algeria_lab_academic_year', cleanYear);
+      safeSetStorage('algeria_lab_academic_year_mode', resolvedMode);
+      safeSetStorage('algeria_lab_academic_year', cleanYear);
       try {
-        const storedPrint = localStorage.getItem('algeria_lab_print_settings');
+        const storedPrint = safeGetStorage('algeria_lab_print_settings');
         if (storedPrint) {
           const parsed = JSON.parse(storedPrint);
           if (!parsed.institution) parsed.institution = {};
           parsed.institution.academicYear = cleanYear;
-          localStorage.setItem('algeria_lab_print_settings', JSON.stringify(parsed));
+          safeSetStorage('algeria_lab_print_settings', JSON.stringify(parsed));
         }
-      } catch (e) {}
+      } catch { /* ignore malformed print settings JSON */ }
       window.dispatchEvent(new Event('academic_year_changed'));
+    }
+  };
+
+  const setFiscalYear = (year: string, mode?: 'auto' | 'manual') => {
+    const autoFiscal = getCurrentFiscalYear();
+    const resolvedMode: 'auto' | 'manual' =
+      mode ?? (!year.trim() || year.trim() === autoFiscal ? 'auto' : 'manual');
+    const cleanYear = resolvedMode === 'auto' ? autoFiscal : (year.trim() || autoFiscal);
+    setFiscalYearModeState(resolvedMode);
+    setFiscalYearState(cleanYear);
+    if (typeof window !== 'undefined') {
+      safeSetStorage('algeria_lab_fiscal_year_mode', resolvedMode);
+      safeSetStorage('algeria_lab_fiscal_year', cleanYear);
+      try {
+        const storedPrint = safeGetStorage('algeria_lab_print_settings');
+        if (storedPrint) {
+          const parsed = JSON.parse(storedPrint);
+          if (!parsed.institution) parsed.institution = {};
+          parsed.institution.fiscalYear = cleanYear;
+          safeSetStorage('algeria_lab_print_settings', JSON.stringify(parsed));
+        }
+      } catch { /* ignore malformed print settings JSON */ }
+      window.dispatchEvent(new Event('fiscal_year_changed'));
     }
   };
 
   const setSchoolLogo = (logoUrl: string) => {
     setSchoolLogoState(logoUrl);
-    if (typeof window !== 'undefined') {
-      if (logoUrl) {
-        localStorage.setItem('algeria_lab_school_logo', logoUrl);
-      } else {
-        localStorage.removeItem('algeria_lab_school_logo');
-      }
+    if (logoUrl) {
+      safeSetStorage('algeria_lab_school_logo', logoUrl);
+    } else {
+      safeRemoveStorage('algeria_lab_school_logo');
     }
   };
 
-  const refreshSchoolData = async () => {
+  const refreshSchoolData = useCallback(async () => {
     if (auth.currentUser) {
-      await loadSchoolData(auth.currentUser);
+      await loadSchoolData(auth.currentUser, true);
     }
-  };
+  }, [loadSchoolData]);
 
   return (
     <SchoolContext.Provider value={{ 
@@ -389,24 +537,20 @@ export function SchoolProvider({ children }: { children: React.ReactNode }) {
       address, 
       jobTitle,
       academicYear,
+      academicYearMode,
       setAcademicYear,
+      fiscalYear,
+      fiscalYearMode,
+      setFiscalYear,
       schoolLogo,
       setSchoolLogo,
       educationLevel,
       hasCompletedSchoolSetup,
       refreshSchoolData,
-      loading
+      loading,
+      loadedUid
     }}>
-      {loading ? (
-        <div className="min-h-screen bg-background flex items-center justify-center">
-          <div className="animate-pulse flex flex-col items-center gap-4">
-            <div className="w-16 h-16 bg-primary rounded-2xl flex items-center justify-center shadow-lg">
-              <div className="w-8 h-8 border-4 border-white border-t-transparent rounded-full animate-spin"></div>
-            </div>
-            <div className="text-primary font-bold">جاري تحميل بيانات المؤسسة...</div>
-          </div>
-        </div>
-      ) : children}
+      {children}
     </SchoolContext.Provider>
   );
 }

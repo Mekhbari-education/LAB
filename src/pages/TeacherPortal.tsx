@@ -1,32 +1,24 @@
 import React, { useState, useEffect } from 'react';
 import { useSchool } from '../context/SchoolContext';
 import { useUserRole } from '../context/UserRoleContext';
-import { onSnapshot, query, addDoc, serverTimestamp, doc, updateDoc, deleteDoc } from 'firebase/firestore';
-import { db, getUserCollection, auth } from '../firebase';
-import { 
-  GraduationCap, 
-  Calendar, 
-  Clock, 
-  FlaskConical, 
-  Beaker, 
-  AlertTriangle, 
-  CheckCircle2, 
-  Plus, 
-  Trash2, 
-  Send, 
-  RefreshCw, 
-  Search, 
-  BookOpen, 
-  Layers, 
-  FileText, 
-  Printer, 
-  ExternalLink, 
-  UserCheck, 
-  Info, 
+import { onSnapshot, addDoc, serverTimestamp } from 'firebase/firestore';
+import { getUserCollection, auth } from '../firebase';
+import {
+  GraduationCap,
+  Calendar,
+  Clock,
+  FlaskConical,
+  Beaker,
+  AlertTriangle,
+  CheckCircle2,
+  Plus,
+  Trash2,
+  Send,
+  BookOpen,
+  Layers,
+  UserCheck,
   Sparkles,
-  ChevronRight,
   ShieldAlert,
-  SlidersHorizontal,
   X,
   Microscope,
   FileSpreadsheet,
@@ -34,7 +26,7 @@ import {
 } from 'lucide-react';
 import { Helmet } from 'react-helmet-async';
 import { motion, AnimatePresence } from 'motion/react';
-import { cn, formatSchoolWithCommune } from '../lib/utils';
+import { cn, resolveActiveLabRank } from '../lib/utils';
 import { Link } from 'react-router-dom';
 import { ROUTES } from '../config/routes';
 
@@ -48,8 +40,9 @@ interface RequestItem {
 }
 
 export default function TeacherPortal() {
-  const { schoolId, schoolName, directorate, commune } = useSchool();
-  const { teacherProfile, setRole, setTeacherLogin } = useUserRole();
+  const { schoolId, schoolName, jobTitle } = useSchool();
+  const { teacherProfile, setTeacherLogin } = useUserRole();
+  const activeLabRank = resolveActiveLabRank(jobTitle);
 
   const [activeTab, setActiveTab] = useState<'request' | 'my-requests' | 'breakage' | 'schedule'>('request');
   const [notification, setNotification] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
@@ -63,7 +56,7 @@ export default function TeacherPortal() {
   const [availableEquip, setAvailableEquip] = useState<{ id: string; name: string }[]>([]);
   const [availableChems, setAvailableChems] = useState<{ id: string; name: string; formula?: string }[]>([]);
   const [myRequests, setMyRequests] = useState<any[]>([]);
-  const [myBreakages, setMyBreakages] = useState<any[]>([]);
+  const [, setMyBreakages] = useState<any[]>([]);
 
   // Lab Booking Form State
   const [activityTitle, setActivityTitle] = useState('');
@@ -75,7 +68,7 @@ export default function TeacherPortal() {
     return d.toISOString().split('T')[0];
   });
   const [timing, setTiming] = useState('08:00 - 10:00');
-  const [lab, setLab] = useState('مخبر العلوم الطبيعية والحياة');
+  const [lab, setLab] = useState('مخبر العلوم الفيزيائية و العلوم الطبيعية');
   const [pedagogicalObjective, setPedagogicalObjective] = useState('');
   const [specialInstructions, setSpecialInstructions] = useState('');
 
@@ -249,7 +242,7 @@ export default function TeacherPortal() {
         localStorage.setItem('offline_activity_requests', JSON.stringify([{ id: Date.now().toString(), ...payload }, ...existing]));
       }
 
-      setNotification({ message: 'تم إرسال طلب الحصة المخبرية بنجاح إلى الناظر ومسؤول المخبر!', type: 'success' });
+      setNotification({ message: `تم إرسال طلب الحصة المخبرية بنجاح إلى الناظر و${activeLabRank}!`, type: 'success' });
       setActivityTitle('');
       setPedagogicalObjective('');
       setSpecialInstructions('');
@@ -296,7 +289,7 @@ export default function TeacherPortal() {
         localStorage.setItem('offline_safety_incidents', JSON.stringify([{ id: Date.now().toString(), ...payload }, ...existing]));
       }
 
-      setNotification({ message: 'تم تسجيل تقرير الإتلاف بنجاح وإحالته لمسؤول المخبر والإدارة.', type: 'success' });
+      setNotification({ message: `تم تسجيل تقرير الإتلاف بنجاح وإحالته إلى ${activeLabRank} والإدارة.`, type: 'success' });
       setBreakageItem('');
       setBreakageDescription('');
     } catch (err: any) {
@@ -545,7 +538,7 @@ export default function TeacherPortal() {
                 <span>بيانات الحصة والتجربة المخبرية</span>
               </h2>
               <p className="text-xs text-secondary mt-1">
-                املأ تفاصيل الحصة ليتم إشعار مسؤول المخبر بتحضير العتاد وإشعار الناظر للاعتماد.
+                املأ تفاصيل الحصة ليتم إشعار {activeLabRank} بتحضير العتاد وإشعار الناظر للاعتماد.
               </p>
             </div>
 
@@ -806,7 +799,7 @@ export default function TeacherPortal() {
               <FlaskConical className="mx-auto text-secondary mb-3 opacity-40" size={48} />
               <p className="text-base font-bold text-primary">لا توجد طلبات حصص مسجلة حتى الآن</p>
               <p className="text-xs text-secondary mt-1 max-w-sm mx-auto">
-                يمكنك الضغط على زر "طلب حصة مخبرية وتجهيز" لإرسال أول طلب إلى الناظر ومسؤول المخبر.
+                يمكنك الضغط على زر "طلب حصة مخبرية وتجهيز" لإرسال أول طلب إلى الناظر و{activeLabRank}.
               </p>
               <button
                 onClick={() => setActiveTab('request')}
@@ -818,9 +811,10 @@ export default function TeacherPortal() {
           ) : (
             <div className="grid grid-cols-1 gap-4">
               {myRequests.map((req) => {
+                const isCompleted = req.status === 'completed';
                 const isApproved = req.status === 'approved';
                 const isRejected = req.status === 'rejected';
-                const isPending = !isApproved && !isRejected;
+                const isPending = !isCompleted && !isApproved && !isRejected;
 
                 return (
                   <div
@@ -834,12 +828,13 @@ export default function TeacherPortal() {
                           <span
                             className={cn(
                               "text-[10px] font-black px-2.5 py-0.5 rounded-full border",
+                              isCompleted && "bg-sky-50 text-sky-800 border-sky-300 dark:bg-sky-950/60 dark:text-sky-200 dark:border-sky-800",
                               isApproved && "bg-emerald-50 text-emerald-800 border-emerald-300 dark:bg-emerald-950/60 dark:text-emerald-200 dark:border-emerald-800",
                               isRejected && "bg-error/10 text-error border-error/30",
                               isPending && "bg-amber-50 text-amber-900 border-amber-300 dark:bg-amber-950/60 dark:text-amber-200 dark:border-amber-800"
                             )}
                           >
-                            {isApproved ? 'معتمد من الناظر' : isRejected ? 'مرفوض / يتطلب تعديل' : 'قيد المراجعة والتحضير'}
+                            {isCompleted ? 'تم تنفيذ الحصة وتوثيقها' : isApproved ? 'معتمد من الناظر' : isRejected ? 'مرفوض / يتطلب تعديل' : 'قيد المراجعة والتحضير'}
                           </span>
                         </div>
                         <p className="text-xs text-secondary mt-1">
@@ -885,7 +880,7 @@ export default function TeacherPortal() {
                     {/* Censor / Director feedback note if available */}
                     {req.censorNotes && (
                       <div className="p-3 bg-amber-500/10 border border-amber-500/20 rounded-xl text-xs text-amber-900 dark:text-amber-200">
-                        <strong>ملاحظة الناظر / مسؤول المخبر:</strong> {req.censorNotes}
+                        <strong>ملاحظة الناظر / {activeLabRank}:</strong> {req.censorNotes}
                       </div>
                     )}
                   </div>

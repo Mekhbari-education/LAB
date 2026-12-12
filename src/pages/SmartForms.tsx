@@ -1,12 +1,9 @@
-import React, { useState, useRef } from 'react';
-import { 
-  FileText, 
-  Plus, 
-  ArrowLeft, 
-  Download, 
-  Printer, 
-  Sparkles, 
-  CheckCircle2, 
+import React, { useState } from 'react';
+import {
+  FileText,
+  Plus,
+  Sparkles,
+  CheckCircle2,
   AlertTriangle,
   ClipboardList,
   PenTool,
@@ -15,13 +12,14 @@ import {
   X
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { useNavigate } from 'react-router-dom';
 import { cn, formatSchoolWithCommune } from '../lib/utils';
 
 import { findSmartForm, ensureApiKey } from '../services/geminiService';
 import { PDFService } from '../services/pdfService';
 import { useSchool } from '../context/SchoolContext';
 import { usePrintSettings } from '../context/PrintSettingsContext';
+import { useRegisterPageActions } from '../context/PageActionsContext';
+import { useFeedback } from '../context/FeedbackContext';
 
 interface FormTemplate {
   id: string;
@@ -41,7 +39,7 @@ const TEMPLATES: FormTemplate[] = [
 export default function SmartForms() {
   const { schoolName, directorate, commune } = useSchool();
   const { openPrintPreview } = usePrintSettings();
-  const navigate = useNavigate();
+  const { notify } = useFeedback();
   const [selectedTemplate, setSelectedTemplate] = useState<FormTemplate | null>(null);
   const [aiQuery, setAiQuery] = useState('');
   const [isFinding, setIsFinding] = useState(false);
@@ -86,7 +84,7 @@ export default function SmartForms() {
           school: formData.establishment || schoolName,
           commune: commune,
           directorate: directorate,
-          laboratory: 'مخبر العلوم والتكنولوجيا'
+          laboratory: 'مخبر العلوم الفيزيائية و العلوم الطبيعية'
         },
         notes: formData.content || undefined
       }
@@ -101,7 +99,7 @@ export default function SmartForms() {
     try {
       const hasKey = await ensureApiKey();
       if (!hasKey) {
-        alert('يرجى اختيار مفتاح API الخاص بك.');
+        notify('يرجى اختيار مفتاح API الخاص بك.', 'warning');
         return;
       }
 
@@ -125,6 +123,43 @@ export default function SmartForms() {
       setIsFinding(false);
     }
   };
+
+  const handlePrintSelectedTemplate = () => {
+    if (!selectedTemplate) return;
+    openPrintPreview({
+      title: selectedTemplate.title,
+      subtitle: `${selectedTemplate.description} · ${formData.establishment || schoolName}`,
+      type: 'table',
+      suggestedOrientation: 'portrait',
+      summaryCards: [
+        { label: 'المؤسسة', value: formData.establishment || schoolName },
+        { label: 'التاريخ', value: formData.date || new Date().toLocaleDateString('ar-DZ') },
+      ],
+      notes: formData.content || '',
+      headers: ['البيان الإداري', 'القيمة المدونة'],
+      rows: [
+        ['المؤسسة التربوية', formData.establishment || schoolName],
+        ['تاريخ التحرير', formData.date || new Date().toLocaleDateString('ar-DZ')],
+        ['الرقم المرجعي', formData.reference || '—'],
+        ['المصلحة / المخبر', 'مخبر العلوم الفيزيائية و العلوم الطبيعية'],
+        ['محتوى وموضوع الاستمارة', formData.content || 'نموذج رسمي مصادق عليه'],
+      ],
+    });
+  };
+
+  useRegisterPageActions(
+    {
+      pageId: 'smart-forms',
+      title: selectedTemplate ? selectedTemplate.title : 'المولد الذكي للنماذج',
+      subtitle: selectedTemplate ? selectedTemplate.description : 'وثائق ومستندات رسمية',
+      onPrintPreview: selectedTemplate ? handlePrintSelectedTemplate : undefined,
+      printPreviewLabel: selectedTemplate ? 'معاينة وطباعة النموذج' : undefined,
+      onDirectPrint: selectedTemplate ? handlePrintSelectedTemplate : undefined,
+      onExportPdf: selectedTemplate ? handleExportPDF : undefined,
+      exportPdfLabel: selectedTemplate ? 'تصدير النموذج PDF رسمي' : undefined,
+    },
+    true
+  );
 
   return (
     <div className="max-w-7xl mx-auto px-6 pb-32 rtl" dir="rtl">
@@ -236,40 +271,6 @@ export default function SmartForms() {
                       <selectedTemplate.icon size={20} />
                     </div>
                     <h3 className="text-xl font-black text-primary">{selectedTemplate.title}</h3>
-                  </div>
-                  <div className="flex gap-3">
-                    <button onClick={handleExportPDF} className="bg-primary text-on-primary px-6 py-3 rounded-full font-black text-sm flex items-center gap-2 hover:scale-105 transition-all shadow-xl shadow-primary/10">
-                      <Download size={18} />
-                      تصدير PDF
-                    </button>
-                    <button 
-                      onClick={() => {
-                        if (!selectedTemplate) return;
-                        openPrintPreview({
-                          title: selectedTemplate.title,
-                          subtitle: `${selectedTemplate.description} · ${formData.establishment || schoolName}`,
-                          type: 'table',
-                          suggestedOrientation: 'portrait',
-                          summaryCards: [
-                            { label: 'المؤسسة', value: formData.establishment || schoolName },
-                            { label: 'التاريخ', value: formData.date || new Date().toLocaleDateString('ar-DZ') }
-                          ],
-                          notes: formData.content || '',
-                          headers: ['البيان الإداري', 'القيمة المدونة'],
-                          rows: [
-                            ['المؤسسة التربوية', formData.establishment || schoolName],
-                            ['تاريخ التحرير', formData.date || new Date().toLocaleDateString('ar-DZ')],
-                            ['الرقم المرجعي', formData.reference || '—'],
-                            ['المصلحة / المخبر', 'مخبر العلوم والتكنولوجيا'],
-                            ['محتوى وموضوع الاستمارة', formData.content || 'نموذج رسمي مصادق عليه']
-                          ]
-                        });
-                      }} 
-                      title="معاينة وطباعة النموذج"
-                      className="p-3 bg-surface border border-outline/10 rounded-full hover:bg-surface-container transition-all"
-                    >
-                      <Printer size={20} />
-                    </button>
                   </div>
                 </div>
 

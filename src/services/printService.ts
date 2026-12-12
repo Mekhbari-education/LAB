@@ -1,8 +1,10 @@
-import { PrintSettings, PrintPreviewData, DEFAULT_PRINT_SETTINGS } from '../types/printSettings';
-import { formatSchoolWithCommune } from '../lib/utils';
+import { PrintSettings, PrintPreviewData, DEFAULT_PRINT_SETTINGS, DEFAULT_STOCK_CARD_PRINT_OPTIONS } from '../types/printSettings';
+import { formatSchoolWithCommune, getCurrentAcademicYear, resolveActiveLabRank, replaceDefaultAndLegacyLabRanks } from '../lib/utils';
 import { sanitizeCustomCss } from '../utils/printCssUtils';
 import logo from '/ministry-logo.png';
 import DOMPurify from 'dompurify';
+import { buildMinistryHeaderHtml } from './printCore';
+import { downloadHtmlAsDocx } from '../utils/docxExportUtils';
 
 export function sanitizeHtml(rawHtml: string): string {
   if (!rawHtml) return '';
@@ -154,20 +156,33 @@ export class PrintService {
       targetWin.document.close();
       try {
         targetWin.document.title = title;
-      } catch (e) {
+      } catch {
         // ignore
       }
 
       const autoPrint = options?.autoPrint !== false;
       if (autoPrint) {
-        setTimeout(() => {
+        const triggerTabPrint = () => {
           try {
-            targetWin?.focus();
-            targetWin?.print();
+            if (targetWin && !targetWin.closed) {
+              targetWin.focus();
+              targetWin.print();
+            }
           } catch (printErr) {
             console.warn('Failed to call print() on new tab:', printErr);
           }
-        }, 450);
+        };
+
+        const fontsReady = (targetWin.document as Document & { fonts?: FontFaceSet }).fonts?.ready;
+        if (fontsReady) {
+          await Promise.race([
+            fontsReady.catch((): void => undefined),
+            new Promise((resolve) => setTimeout(resolve, 650)),
+          ]);
+          setTimeout(triggerTabPrint, 120);
+        } else {
+          setTimeout(triggerTabPrint, 450);
+        }
       }
     } catch (err) {
       console.error('Error populating new print tab:', err);
@@ -190,8 +205,16 @@ export class PrintService {
       summaryCards = [],
       notes,
       suggestedOrientation,
-      customHtml: rawCustomHtml
+      customHtml,
+      renderCustomHtml,
+      defaultStockCardOptions
     } = data;
+
+    const rawCustomHtml = renderCustomHtml
+      ? renderCustomHtml(settings, { ...DEFAULT_STOCK_CARD_PRINT_OPTIONS, ...(defaultStockCardOptions || {}) })
+      : customHtml;
+
+    const activeRank = resolveActiveLabRank(settings.signatures?.labManagerTitle);
 
     let extractedCustomBody = '';
     let extractedCustomStyles = '';
@@ -209,9 +232,9 @@ export class PrintService {
       }
       const bodyMatch = rawCustomHtml.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
       if (bodyMatch) {
-        extractedCustomBody = sanitizeHtml(bodyMatch[1]);
+        extractedCustomBody = replaceDefaultAndLegacyLabRanks(sanitizeHtml(bodyMatch[1]), activeRank);
       } else {
-        extractedCustomBody = sanitizeHtml(rawCustomHtml);
+        extractedCustomBody = replaceDefaultAndLegacyLabRanks(sanitizeHtml(rawCustomHtml), activeRank);
       }
     }
 
@@ -352,6 +375,17 @@ export class PrintService {
       size: ${paperSize} ${orientation} !important;
       margin: ${marginMm}mm;
     }
+    ${gutterMm > 0 && !isStandaloneCardsDoc ? `
+    /* In RTL (<html dir="rtl">), odd/front sheets (وجه الصفحة) match @page :left and even/back sheets (الصفحة الخلفية) match @page :right */
+    @page :left {
+      margin-right: ${marginMm + gutterMm}mm;
+      margin-left: ${marginMm}mm;
+    }
+    @page :right {
+      margin-left: ${marginMm + gutterMm}mm;
+      margin-right: ${marginMm}mm;
+    }
+    ` : ''}
 
     * {
       box-sizing: border-box;
@@ -374,7 +408,7 @@ export class PrintService {
     .sheet.report-root-sheet {
       width: 100%;
       background: #ffffff;
-      padding-right: ${gutterMm}mm;
+      padding: 0;
       position: relative;
     }
 
@@ -756,6 +790,11 @@ export class PrintService {
         display: none !important;
       }
     ` : ''}
+    ${!settings.signatures.showEconomist ? `
+      .signatures-grid .sig-box-economist {
+        display: none !important;
+      }
+    ` : ''}
     ${settings.signatures.signersCount === 1 ? `
       .signatures-grid .sig-box:nth-child(2),
       .signatures-grid .sig-box:nth-child(3),
@@ -935,7 +974,7 @@ export class PrintService {
         max-width: ${sheetWidth} !important;
         min-height: ${sheetMinHeight} !important;
         background: #ffffff !important;
-        padding: ${marginMm}mm !important;
+        padding: ${marginMm}mm ${marginMm + gutterMm}mm ${marginMm}mm ${marginMm}mm !important;
         box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.12), 0 8px 10px -6px rgba(0, 0, 0, 0.08) !important;
         border: 1px solid #e2e8f0 !important;
         border-radius: 4px;
@@ -949,6 +988,16 @@ export class PrintService {
         size: ${paperSize} ${orientation} !important;
         margin: ${marginMm}mm;
       }
+      ${gutterMm > 0 && !isStandaloneCardsDoc ? `
+      @page :left {
+        margin-right: ${marginMm + gutterMm}mm;
+        margin-left: ${marginMm}mm;
+      }
+      @page :right {
+        margin-left: ${marginMm + gutterMm}mm;
+        margin-right: ${marginMm}mm;
+      }
+      ` : ''}
 
       html, body {
         width: 100% !important;
@@ -1044,6 +1093,9 @@ export class PrintService {
           size: ${paperSize} ${orientation} !important;
           margin: 3mm !important;
         }
+        .sheet.report-root-sheet {
+          padding-right: 0 !important;
+        }
       }
     ` : ''}
 
@@ -1079,7 +1131,7 @@ export class PrintService {
   </div>
 
   <div class="sheet report-root-sheet">
-    ${watermarkText ? `
+    ${watermarkText && !extractedCustomBody.includes('pcard-watermark') ? `
     <div style="position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%) rotate(-35deg); font-size: 65pt; font-weight: 900; color: rgba(180, 190, 175, 0.16); border: 5px dashed rgba(180, 190, 175, 0.2); padding: 8px 36px; border-radius: 12px; pointer-events: none; z-index: 99; white-space: nowrap; letter-spacing: 4px; user-select: none;">
       ${watermarkText}
     </div>
@@ -1105,7 +1157,7 @@ export class PrintService {
         <div class="header-col-left">
           <div><strong>السنة الدراسية:</strong> ${inst.academicYear}</div>
           ${inst.showDate ? `<div><strong>تاريخ الإصدار:</strong> ${currentDate}</div>` : ''}
-          <div><strong>الصفة:</strong> ${sig.labManagerTitle}</div>
+          <div><strong>الصفة:</strong> ${resolveActiveLabRank(sig.labManagerTitle)}</div>
         </div>
       </div>
     </header>
@@ -1187,7 +1239,7 @@ export class PrintService {
     ${notes && !hasBuiltInHeader ? `
     <div class="notes-box">
       <strong>ملاحظات وإرشادات إدارية:</strong>
-      <div>${notes}</div>
+      <div>${replaceDefaultAndLegacyLabRanks(notes, activeRank)}</div>
     </div>
     ` : ''}
 
@@ -1196,8 +1248,8 @@ export class PrintService {
       ${sig.showLabManager ? `
       <div class="signature-card">
         <div>
-          <div class="signature-card-title">${sig.labManagerTitle}</div>
-          <div class="signature-card-subtitle">(الاسم، التوقيع والختم)</div>
+          <div class="signature-card-title">${resolveActiveLabRank(sig.labManagerTitle)}</div>
+          <div class="signature-card-subtitle">(الختم والإمضاء)</div>
         </div>
         ${sig.reserveStampSpace ? `<div class="stamp-circle-zone">موضع الختم</div>` : ''}
       </div>
@@ -1207,7 +1259,17 @@ export class PrintService {
       <div class="signature-card">
         <div>
           <div class="signature-card-title">${(sig.nazirTitle || 'الناظر').replace(/ناظر\s*الدروس/g, 'الناظر')}</div>
-          <div class="signature-card-subtitle">(التوقيع والختم)</div>
+          <div class="signature-card-subtitle">(الختم والإمضاء)</div>
+        </div>
+        ${sig.reserveStampSpace ? `<div class="stamp-circle-zone">موضع الختم</div>` : ''}
+      </div>
+      ` : ''}
+
+      ${sig.showEconomist ? `
+      <div class="signature-card">
+        <div>
+          <div class="signature-card-title">${sig.economistTitle || 'المقتصد / المسير المالي'}</div>
+          <div class="signature-card-subtitle">(الختم والإمضاء)</div>
         </div>
         ${sig.reserveStampSpace ? `<div class="stamp-circle-zone">موضع الختم</div>` : ''}
       </div>
@@ -1237,7 +1299,7 @@ export class PrintService {
       <div class="signature-card">
         <div>
           <div class="signature-card-title">${sig.principalTitle}</div>
-          <div class="signature-card-subtitle">(تأشيرة المصادقة والختم الرسمي)</div>
+          <div class="signature-card-subtitle">(الختم والإمضاء)</div>
         </div>
         ${sig.reserveStampSpace ? `<div class="stamp-circle-zone">موضع الختم</div>` : ''}
       </div>
@@ -1268,7 +1330,6 @@ export class PrintService {
   ): string {
     const qrConfig = settings.qrSticker;
     const cols = qrConfig.gridColumns || 3;
-    const widthMm = qrConfig.stickerWidthMm || 63.5;
     const heightMm = qrConfig.stickerHeightMm || 38.1;
 
     return `
@@ -1439,7 +1500,7 @@ export class PrintService {
   }
 
   /**
-   * Generates official Word Document (.doc) HTML for reports, inventories, or tables
+   * Generates official Word Document (.docx) HTML for reports, inventories, or tables
    * matching the Algerian Ministry standard with 100% fidelity to the PDF.
    */
   static generateReportWordHtml(data: PrintPreviewData, settings: PrintSettings = DEFAULT_PRINT_SETTINGS): string {
@@ -1493,8 +1554,8 @@ export class PrintService {
     const sig = settings.signatures;
     const formattedSchool = formatSchoolWithCommune(inst.school, inst.commune) || 'المؤسسة التعليمية';
     const directorate = inst.directorate || 'مديرية التربية لولاية';
-    const labName = inst.laboratory || 'مخبر العلوم والتكنولوجيا';
-    const academicYear = inst.academicYear || `${new Date().getFullYear() - 1} / ${new Date().getFullYear()}`;
+    const labName = inst.laboratory || 'مخبر العلوم الفيزيائية و العلوم الطبيعية';
+    const academicYear = inst.academicYear || getCurrentAcademicYear(new Date(), true);
     const dateStr = new Date().toLocaleDateString('ar-DZ', { year: 'numeric', month: 'long', day: 'numeric' });
 
     return `
@@ -1695,22 +1756,16 @@ export class PrintService {
       <body lang="AR-DZ" dir="rtl">
         <div class="Section1">
           ${!hasBuiltInHeader ? `
-          <p class="republic-title">${inst.country || 'الجمهورية الجزائرية الديمقراطية الشعبية'}</p>
-          <p class="ministry-title">${inst.ministry || 'وزارة التربية الوطنية'}</p>
-
-          <table class="header-table" dir="rtl">
-            <tr>
-              <td style="text-align: right; width: 50%;">
-                <div>${directorate}</div>
-                <div>${formattedSchool}</div>
-                <div><strong>المصلحة / المخبر:</strong> ${labName}</div>
-              </td>
-              <td style="text-align: left; width: 50%;" dir="rtl">
-                <div><strong>السنة الدراسية:</strong> ${academicYear}</div>
-                <div><strong>تاريخ الإصدار:</strong> ${dateStr}</div>
-              </td>
-            </tr>
-          </table>
+          ${buildMinistryHeaderHtml({
+            country: inst.country,
+            ministry: inst.ministry,
+            directorate,
+            schoolName: inst.school,
+            commune: inst.commune,
+            departmentValue: labName,
+            academicYear,
+            extraLeftLines: [`<div><strong>تاريخ الإصدار:</strong> ${dateStr}</div>`],
+          })}
 
           <table class="banner-table" dir="rtl">
             <tr>
@@ -1766,29 +1821,40 @@ export class PrintService {
             </table>
           ` : ''}
 
-          ${(sig.showSignatures && !hasBuiltInSignatures) ? `
+          ${(sig.showSignatures && !hasBuiltInSignatures) ? (() => {
+            const wordColCount = 2 + (sig.showNazir ? 1 : 0) + (sig.showEconomist ? 1 : 0);
+            const wordColWidth = `${(100 / wordColCount).toFixed(1)}%`;
+            return `
             <table class="signatures-table" dir="rtl">
               <tr>
-                <td style="width: ${sig.showNazir ? '33.3%' : '50%'};">
-                  <div class="sig-title">${sig.labManagerTitle || 'المسؤول عن المخبر'}</div>
-                  <div class="sig-space">(الاسم، التوقيع والختم)</div>
+                <td style="width: ${wordColWidth};">
+                  <div class="sig-title">${resolveActiveLabRank(sig.labManagerTitle)}</div>
+                  <div class="sig-space">(الختم والإمضاء)</div>
                   <div style="font-size: 7.5pt; color: #777;">حرر بتاريخ: ....................</div>
                 </td>
                 ${sig.showNazir ? `
-                <td style="width: 33.3%;">
+                <td style="width: ${wordColWidth};">
                   <div class="sig-title">${(sig.nazirTitle || 'الناظر').replace(/ناظر\s*الدروس/g, 'الناظر')}</div>
-                  <div class="sig-space">(التوقيع والختم)</div>
+                  <div class="sig-space">(الختم والإمضاء)</div>
                   <div style="font-size: 7.5pt; color: #777;">الختم ومصادقة</div>
                 </td>
                 ` : ''}
-                <td style="width: ${sig.showNazir ? '33.3%' : '50%'};">
+                ${sig.showEconomist ? `
+                <td style="width: ${wordColWidth};">
+                  <div class="sig-title">${sig.economistTitle || 'المقتصد / المسير المالي'}</div>
+                  <div class="sig-space">(الختم والإمضاء)</div>
+                  <div style="font-size: 7.5pt; color: #777;">التأشيرة المالية</div>
+                </td>
+                ` : ''}
+                <td style="width: ${wordColWidth};">
                   <div class="sig-title">${sig.principalTitle || 'مدير(ة) المؤسسة'}</div>
-                  <div class="sig-space">(التوقيع والختم)</div>
+                  <div class="sig-space">(الختم والإمضاء)</div>
                   <div style="font-size: 7.5pt; color: #777;">في: .............................</div>
                 </td>
               </tr>
             </table>
-          ` : ''}
+          `;
+          })() : ''}
 
           <table class="footer-table" dir="rtl">
             <tr>
@@ -1804,21 +1870,25 @@ export class PrintService {
   }
 
   /**
-   * Directly downloads any report or inventory preview data as Word (.doc)
+   * Directly downloads any report or inventory preview data as genuine OOXML Word (.docx)
    */
-  static downloadReportWord(data: PrintPreviewData, settings: PrintSettings = DEFAULT_PRINT_SETTINGS): void {
+  static downloadReportWord(
+    data: PrintPreviewData,
+    settings: PrintSettings = DEFAULT_PRINT_SETTINGS,
+    fileName?: string
+  ): void {
     const html = this.generateReportWordHtml(data, settings);
-    const blob = new Blob(['\ufeff', html], {
-      type: 'application/msword;charset=utf-8'
+    const orientation: 'portrait' | 'landscape' =
+      data.suggestedOrientation === 'landscape'
+        ? 'landscape'
+        : data.suggestedOrientation === 'portrait'
+          ? 'portrait'
+          : settings.layout.orientation === 'landscape'
+            ? 'landscape'
+            : 'portrait';
+    downloadHtmlAsDocx(html, fileName || data.title || 'تقرير_المخبر', {
+      orientation,
+      title: data.title,
     });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    const safeTitle = data.title.replace(/[/\\?%*:|"<>]/g, '_');
-    link.download = `${safeTitle}.doc`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
   }
 }

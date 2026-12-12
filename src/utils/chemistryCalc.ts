@@ -97,7 +97,7 @@ export function calculateMolarMass(formula?: string): number | null {
     '₀': '0', '₁': '1', '₂': '2', '₃': '3', '₄': '4',
     '₅': '5', '₆': '6', '₇': '7', '₈': '8', '₉': '9',
   };
-  let normalized = formula
+  const normalized = formula
     .trim()
     .replace(/[₀-₉]/g, m => subscriptMap[m] || m)
     .replace(/,/g, '.')
@@ -105,8 +105,8 @@ export function calculateMolarMass(formula?: string): number | null {
 
   if (!normalized) return null;
 
-  // Split hydrates on ·, •, *, or dot between formula parts (not decimal dot inside numbers)
-  const parts = normalized.split(/[·•*]|(?<=[A-Za-z)\]])\.(?=\d|[A-Z])/);
+  // Split hydrates on ·, •, *, or dot between formula parts (e.g. FeSO4.7H2O or CuSO4.5H2O)
+  const parts = normalized.split(/[·•*]|(?<=[A-Za-z0-9)\]])\.(?=[A-Z]|\d+[A-Z])/);
   let total = 0;
   for (const part of parts) {
     const mass = parseSegmentMass(part);

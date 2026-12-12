@@ -1,3 +1,5 @@
+import { getCurrentAcademicYear, getCurrentFiscalYear } from '../lib/utils';
+
 export type PrintPaperSize = 'a4' | 'a3' | 'a5' | 'letter';
 export type PrintOrientation = 'portrait' | 'landscape' | 'auto';
 export type PrintMargins = 'compact' | 'standard' | 'spacious';
@@ -17,6 +19,7 @@ export interface InstitutionPrintSettings {
   commune?: string;
   laboratory: string;
   academicYear: string;
+  fiscalYear?: string;
   headerStyle: PrintHeaderStyle;
   showRepublicHeader: boolean;
   showMinistry: boolean;
@@ -63,6 +66,8 @@ export interface SignaturesPrintSettings {
   inspectorTitle: string;
   showNazir?: boolean;
   nazirTitle?: string;
+  showEconomist?: boolean;
+  economistTitle?: string;
   signersCount?: number;
   reserveStampSpace: boolean;
   customDisclaimer: string;
@@ -99,8 +104,9 @@ export const DEFAULT_PRINT_SETTINGS: PrintSettings = {
     directorate: 'مديرية التربية لولاية الجزائر',
     school: 'مؤسسة التعليم الثانوي والتقني',
     commune: '',
-    laboratory: 'مخبر العلوم الفيزيائية والطبيعية',
-    academicYear: '2025/2026',
+    laboratory: 'مخبر العلوم الفيزيائية و العلوم الطبيعية',
+    academicYear: getCurrentAcademicYear(),
+    fiscalYear: getCurrentFiscalYear(),
     headerStyle: 'official',
     showRepublicHeader: true,
     showMinistry: true,
@@ -135,7 +141,7 @@ export const DEFAULT_PRINT_SETTINGS: PrintSettings = {
   signatures: {
     showSignatures: true,
     showLabManager: true,
-    labManagerTitle: 'المسؤول عن المخبر',
+    labManagerTitle: 'الملحق الرئيس بالمخابر',
     showPrincipal: true,
     principalTitle: 'مدير(ة) المؤسسة',
     showTeacher: false,
@@ -144,6 +150,8 @@ export const DEFAULT_PRINT_SETTINGS: PrintSettings = {
     inspectorTitle: 'مفتش المادة',
     showNazir: true,
     nazirTitle: 'الناظر',
+    showEconomist: false,
+    economistTitle: 'المقتصد / المسير المالي',
     signersCount: 3,
     reserveStampSpace: true,
     customDisclaimer: 'وثيقة رسمية مصادق عليها صادرة عن النظام الرقمي للمخابر المدرسية'
@@ -162,6 +170,46 @@ export const DEFAULT_PRINT_SETTINGS: PrintSettings = {
     qrSize: 80
   },
   defaultOutput: 'dialog'
+};
+
+export type StockCardSides = 'both' | 'front' | 'back';
+export type StockCardSignersMode = 'both' | 'officer_only' | 'director_only' | 'none';
+export type StockCardAccentTheme = 'chemical_blue' | 'ministry_green' | 'slate_dark';
+
+export interface StockCardPrintOptions {
+  sides: StockCardSides;
+  showHeader: boolean;
+  showLogo: boolean;
+  showQrCode: boolean;
+  showStampBox: boolean;
+  showGhs: boolean;
+  showCatalogImage: boolean;
+  showSafetyStrip: boolean;
+  showSafetyRules: boolean;
+  showFiscalClose: boolean;
+  showInitialStockRow: boolean;
+  signersMode: StockCardSignersMode;
+  accentTheme: StockCardAccentTheme;
+  officerTitleOverride?: string;
+  directorTitleOverride?: string;
+}
+
+export const DEFAULT_STOCK_CARD_PRINT_OPTIONS: StockCardPrintOptions = {
+  sides: 'both',
+  showHeader: true,
+  showLogo: true,
+  showQrCode: true,
+  showStampBox: true,
+  showGhs: true,
+  showCatalogImage: true,
+  showSafetyStrip: true,
+  showSafetyRules: true,
+  showFiscalClose: true,
+  showInitialStockRow: true,
+  signersMode: 'both',
+  accentTheme: 'chemical_blue',
+  officerTitleOverride: '',
+  directorTitleOverride: ''
 };
 
 export interface PrintPreviewData {
@@ -190,4 +238,8 @@ export interface PrintPreviewData {
   customHtml?: string;
   suggestedOrientation?: PrintOrientation;
   suggestedPaperSize?: PrintPaperSize;
+  stockCardKind?: 'chemical' | 'glassware';
+  defaultStockCardOptions?: Partial<StockCardPrintOptions>;
+  renderCustomHtml?: (settings: PrintSettings, stockCardOptions: StockCardPrintOptions) => string;
 }
+

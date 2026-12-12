@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { useRegisterPageAi } from '../context/PageAiContext';
 import { ArrowLeft, FlaskConical, Beaker, RotateCcw, Droplet, Plus, Trash2, Info } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from '../lib/utils';
@@ -90,9 +91,9 @@ export default function VirtualLab() {
       if (chemical.type === 'acid') newBalance -= 1;
       if (chemical.type === 'base') newBalance += 1;
 
-      let hasIndicator = container.state.hasIndicator || chemical.type === 'indicator';
+      const hasIndicator = container.state.hasIndicator || chemical.type === 'indicator';
       
-      let baseColor = container.state.color;
+      const baseColor = container.state.color;
       let addedColor = chemical.color;
       
       // Indicator logic (Phenolphthalein turns pink in base)
@@ -128,9 +129,30 @@ export default function VirtualLab() {
     setSelectedContainerId(null);
   };
 
-  const getContainerIcon = (type: 'beaker' | 'flask') => {
-    return type === 'beaker' ? Beaker : FlaskConical;
-  };
+  useRegisterPageAi({
+    pageId: 'virtual-lab',
+    titleAr: 'المخبر الافتراضي للتفاعلات',
+    supportsStemTutor: true,
+    stemState: useMemo(
+      () => ({
+        containersCount: containers.length,
+        selectedContainerId,
+        containers: containers.map((c, idx) => ({
+          index: idx + 1,
+          type: c.type === 'beaker' ? 'بيشر' : 'دورق أفالون',
+          isSelected: c.id === selectedContainerId,
+          volumeMl: c.state.volume,
+          acidBaseBalance: c.state.acidBaseBalance,
+          hasIndicator: c.state.hasIndicator,
+          mixedReagents: Array.from(c.state.mixedIds).map((id) => {
+            const chem = CHEMICALS.find((x) => x.id === id);
+            return chem ? `${chem.name} (${chem.symbol})` : id;
+          }),
+        })),
+      }),
+      [containers, selectedContainerId]
+    ),
+  });
 
   return (
     <div className="flex flex-col h-screen bg-surface rtl font-sans" dir="rtl">
@@ -275,8 +297,7 @@ export default function VirtualLab() {
                    </motion.div>
                 )}
 
-                {containers.map((container, index) => {
-                  const Icon = getContainerIcon(container.type);
+                {containers.map((container) => {
                   const isSelected = selectedContainerId === container.id;
                   
                   return (

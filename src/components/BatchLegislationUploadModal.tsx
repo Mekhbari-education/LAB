@@ -1,26 +1,22 @@
-import React, { useState, useRef, useCallback } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
-import { 
-  Files, 
-  UploadCloud, 
-  X, 
-  CheckCircle2, 
-  AlertCircle, 
-  Trash2, 
-  Eye, 
-  Sparkles, 
-  Globe, 
-  Building2, 
-  ShieldCheck, 
-  FileText, 
-  Scale, 
-  FileSignature, 
-  BookOpen, 
-  Filter, 
-  Calendar,
-  Layers,
-  ArrowRight,
-  Check,
+import React, { useState, useRef } from 'react';
+import { motion } from 'motion/react';
+import {
+  Files,
+  UploadCloud,
+  X,
+  CheckCircle2,
+  AlertCircle,
+  Trash2,
+  Eye,
+  Sparkles,
+  Globe,
+  Building2,
+  ShieldCheck,
+  FileText,
+  Scale,
+  FileSignature,
+  BookOpen,
+  Filter,
   RefreshCw
 } from 'lucide-react';
 import { db, getUserCollection, auth } from '../firebase';
@@ -28,6 +24,8 @@ import { collection, addDoc, serverTimestamp } from 'firebase/firestore';
 import { saveFileWithResilientFallback } from '../lib/fileStorage';
 import { usePdfPreview } from '../context/PdfPreviewContext';
 import { LegislationDoc } from '../pages/SchoolLegislation';
+import { resolveActiveLabRank } from '../lib/utils';
+import { notifyGlobal, confirmGlobal } from '../context/FeedbackContext';
 
 export interface BatchItem {
   id: string;
@@ -132,7 +130,7 @@ export function parseLegislationFileInfo(file: File): Omit<BatchItem, 'id' | 'fi
 
   // 4. Detect Reference Number (e.g. رقم 24-15, رقم 123, N° 08-315, 23-45)
   let reference = '';
-  const refPattern = /(?:رقم|num[eé]ro|n[°o\.]?)\s*([0-9]+(?:\s*[-/]\s*[0-9]+)?)/i;
+  const refPattern = /(?:رقم|num[eé]ro|n[°o.]?)\s*([0-9]+(?:\s*[-/]\s*[0-9]+)?)/i;
   const refMatch = cleanName.match(refPattern);
   if (refMatch) {
     reference = `رقم ${refMatch[1].replace(/\s+/g, '')}`;
@@ -145,7 +143,7 @@ export function parseLegislationFileInfo(file: File): Omit<BatchItem, 'id' | 'fi
   }
 
   // 5. Detect Date
-  let detectedDate = '';
+  let detectedDate: string;
   // Try YYYY-MM-DD or YYYY/MM/DD
   const isoMatch = cleanName.match(/\b(19\d\d|20\d\d)[-/.](0[1-9]|1[0-2])[-/.](0[1-9]|[12]\d|3[01])\b/);
   if (isoMatch) {
@@ -222,7 +220,6 @@ export default function BatchLegislationUploadModal({
 
   // Bulk actions helper states
   const [bulkCategory, setBulkCategory] = useState<LegislationDoc['category'] | ''>('');
-  const [bulkDate, setBulkDate] = useState<string>('');
 
   if (!isOpen) return null;
 
@@ -270,8 +267,15 @@ export default function BatchLegislationUploadModal({
     setItems(prev => prev.filter(item => item.id !== id));
   };
 
-  const clearAll = () => {
-    if (items.length > 0 && window.confirm('هل تريد إلغاء وإفراغ قائمة الملفات المحددة؟')) {
+  const clearAll = async () => {
+    if (items.length === 0) return;
+    const confirmed = await confirmGlobal({
+      title: 'إفراغ قائمة الملفات',
+      message: 'هل تريد إلغاء وإفراغ قائمة الملفات المحددة؟',
+      confirmLabel: 'إفراغ القائمة',
+      tone: 'danger'
+    });
+    if (confirmed) {
       setItems([]);
     }
   };
@@ -281,18 +285,13 @@ export default function BatchLegislationUploadModal({
     setItems(prev => prev.map(item => ({ ...item, category: bulkCategory })));
   };
 
-  const applyBulkDate = () => {
-    if (!bulkDate) return;
-    setItems(prev => prev.map(item => ({ ...item, date: bulkDate })));
-  };
-
   const handleStartUpload = async () => {
     if (items.length === 0) return;
 
     // Validate that all items have at least title
     const invalidItems = items.filter(it => !it.title.trim());
     if (invalidItems.length > 0) {
-      alert(`يرجى كتابة عنوان لجميع الملفات (${invalidItems.length} ملفات بدون عنوان)`);
+      notifyGlobal(`يرجى كتابة عنوان لجميع الملفات (${invalidItems.length} ملفات بدون عنوان)`, 'warning');
       return;
     }
 
@@ -345,7 +344,7 @@ export default function BatchLegislationUploadModal({
             fileName: uploadResult.fileName,
             storageType: uploadResult.storageType || null,
             isPublic: false,
-            publishedBy: auth.currentUser?.email || 'مسؤول المخبر',
+            publishedBy: auth.currentUser?.email || resolveActiveLabRank(),
             createdAt: serverTimestamp()
           });
         }

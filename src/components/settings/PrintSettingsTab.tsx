@@ -1,35 +1,35 @@
-import React, { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
-import { 
-  Printer, 
-  Save, 
-  RotateCcw, 
-  FileCheck, 
-  Sliders, 
-  Building2, 
-  Layout, 
-  Palette, 
-  PenTool, 
+import {
+  Printer,
+  Save,
+  RotateCcw,
+  Building2,
+  Layout,
+  Palette,
+  PenTool,
   QrCode,
   CheckCircle2,
-  FileText,
-  Eye,
-  Sparkles
+  Eye
 } from 'lucide-react';
 import { usePrintSettings } from '../../context/PrintSettingsContext';
 import { useSchool } from '../../context/SchoolContext';
-import { 
-  PrintPaperSize, 
-  PrintOrientation, 
-  PrintMargins, 
-  PrintScale, 
-  PrintColorMode, 
-  PrintHeaderStyle,
-  QRStickerPreset 
+import { useUserRole } from '../../context/UserRoleContext';
+import { resolveProfileLabRank } from '../../lib/utils';
+import {
+  PrintPaperSize,
+  PrintOrientation,
+  PrintMargins,
+  PrintScale,
+  PrintColorMode,
+  QRStickerPreset
 } from '../../types/printSettings';
-import logo from '/ministry-logo.png';
 
-export default function PrintSettingsTab() {
+interface PrintSettingsTabProps {
+  profileRank?: string;
+}
+
+export default function PrintSettingsTab({ profileRank }: PrintSettingsTabProps) {
   const { 
     settings, 
     updateSettings, 
@@ -40,9 +40,30 @@ export default function PrintSettingsTab() {
     openPrintPreview
   } = usePrintSettings();
 
-  const { schoolName } = useSchool();
+  const { jobTitle } = useSchool();
+  const { userProfile } = useUserRole();
+  const activeLabRank = resolveProfileLabRank(
+    [profileRank, userProfile?.grade, jobTitle],
+    settings.signatures.labManagerTitle
+  );
+  const lastSyncedProfileRankRef = useRef<string | null>(null);
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [isTestPrinting, setIsTestPrinting] = useState(false);
+
+  useEffect(() => {
+    if (!activeLabRank) return;
+    if (lastSyncedProfileRankRef.current !== activeLabRank) {
+      lastSyncedProfileRankRef.current = activeLabRank;
+      if (settings.signatures.labManagerTitle !== activeLabRank) {
+        updateSettings({
+          signatures: {
+            ...settings.signatures,
+            labManagerTitle: activeLabRank
+          }
+        });
+      }
+    }
+  }, [activeLabRank, settings.signatures, updateSettings]);
 
   const inst = settings.institution;
   const layout = settings.layout;
@@ -207,7 +228,7 @@ export default function PrintSettingsTab() {
               type="text"
               value={inst.commune || ''}
               onChange={(e) => updateSettings({ institution: { ...inst, commune: e.target.value } })}
-              placeholder="مثال: عين كرشة"
+              placeholder="مثال: اسم البلدية"
               className="w-full px-4 py-3 rounded-xl bg-surface-container border border-outline-variant/30 focus:border-primary focus:ring-1 focus:ring-primary text-sm font-semibold"
             />
           </div>
@@ -522,19 +543,30 @@ export default function PrintSettingsTab() {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
               <div className="p-4 bg-surface-container rounded-2xl space-y-3">
                 <label className="flex items-center justify-between font-bold text-xs text-primary">
-                  <span>خانة المسؤول عن المخبر</span>
-                  <input
-                    type="checkbox"
-                    checked={sig.showLabManager}
-                    onChange={(e) => updateSettings({ signatures: { ...sig, showLabManager: e.target.checked } })}
-                    className="w-4 h-4 rounded text-primary"
-                  />
+                  <span>خانة {activeLabRank}</span>
+                  <div className="flex items-center gap-2">
+                    {sig.labManagerTitle.trim() !== activeLabRank && (
+                      <button
+                        type="button"
+                        onClick={() => updateSettings({ signatures: { ...sig, labManagerTitle: activeLabRank } })}
+                        className="text-[11px] font-bold text-primary hover:underline"
+                      >
+                        مزامنة مع الملف الشخصي
+                      </button>
+                    )}
+                    <input
+                      type="checkbox"
+                      checked={sig.showLabManager}
+                      onChange={(e) => updateSettings({ signatures: { ...sig, showLabManager: e.target.checked } })}
+                      className="w-4 h-4 rounded text-primary"
+                    />
+                  </div>
                 </label>
                 <input
                   type="text"
                   value={sig.labManagerTitle}
                   onChange={(e) => updateSettings({ signatures: { ...sig, labManagerTitle: e.target.value } })}
-                  placeholder="الصفة الرسمية (مثال: المسؤول عن المخبر)"
+                  placeholder={`الصفة الرسمية (مثال: ${activeLabRank})`}
                   className="w-full px-4 py-2.5 rounded-xl bg-surface border border-outline-variant/30 text-xs font-semibold"
                 />
               </div>
@@ -592,6 +624,25 @@ export default function PrintSettingsTab() {
                   value={sig.inspectorTitle}
                   onChange={(e) => updateSettings({ signatures: { ...sig, inspectorTitle: e.target.value } })}
                   placeholder="الصفة (مثال: مفتش المادة)"
+                  className="w-full px-4 py-2.5 rounded-xl bg-surface border border-outline-variant/30 text-xs font-semibold"
+                />
+              </div>
+
+              <div className="p-4 bg-surface-container rounded-2xl space-y-3">
+                <label className="flex items-center justify-between font-bold text-xs text-primary">
+                  <span>خانة المقتصد / المسير المالي</span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(sig.showEconomist)}
+                    onChange={(e) => updateSettings({ signatures: { ...sig, showEconomist: e.target.checked } })}
+                    className="w-4 h-4 rounded text-primary"
+                  />
+                </label>
+                <input
+                  type="text"
+                  value={sig.economistTitle || 'المقتصد / المسير المالي'}
+                  onChange={(e) => updateSettings({ signatures: { ...sig, economistTitle: e.target.value } })}
+                  placeholder="الصفة (مثال: المقتصد / المسير المالي)"
                   className="w-full px-4 py-2.5 rounded-xl bg-surface border border-outline-variant/30 text-xs font-semibold"
                 />
               </div>

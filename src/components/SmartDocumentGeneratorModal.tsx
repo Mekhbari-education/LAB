@@ -1,27 +1,21 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { 
-  Sparkles, 
-  Wand2, 
-  X, 
-  FileText, 
-  FileDown, 
-  Download, 
-  Printer, 
-  Copy, 
-  Check, 
-  Plus, 
-  Trash2, 
-  Edit3, 
-  Eye, 
-  ExternalLink, 
-  Share2, 
-  Save, 
-  Building2, 
-  Calendar, 
-  CheckCircle2, 
-  Clock, 
-  Layers, 
+import {
+  Sparkles,
+  Wand2,
+  X,
+  FileDown,
+  Download,
+  Copy,
+  Check,
+  Plus,
+  Trash2,
+  Edit3,
+  Eye,
+  ExternalLink,
+  Save,
+  Building2,
+  CheckCircle2,
   FileCode,
   FileSpreadsheet,
   AlertCircle
@@ -57,7 +51,7 @@ const PRESET_PROMPTS = [
   {
     title: 'طلب كواشف وزجاجيات لمخبر العلوم',
     icon: '🧪',
-    prompt: 'أريد مراسلة داخلية رسمية من أستاذ مسؤول مخبر العلوم الطبيعية إلى مدير المؤسسة والمقتصد لطلب توفير كواشف كيميائية نقية وأواني زجاجية بيركس للأعمال التطبيقية للثلاثي الثاني.'
+    prompt: 'أريد مراسلة داخلية رسمية من أستاذ مسؤول مخبر العلوم الفيزيائية و العلوم الطبيعية إلى مدير المؤسسة والمقتصد لطلب توفير كواشف كيميائية نقية وأواني زجاجية بيركس للأعمال التطبيقية للثلاثي الثاني.'
   },
   {
     title: 'طلب صيانة وإصلاح مجاهر ضوئية',
@@ -81,7 +75,7 @@ export default function SmartDocumentGeneratorModal({
   onClose,
   onSaveDocument
 }: SmartDocumentGeneratorModalProps) {
-  const { schoolName, directorate, commune, academicYear } = useSchool();
+  const { schoolName, directorate, commune, academicYear, jobTitle } = useSchool();
   const { openPdfPreview } = usePdfPreview();
 
   const [prompt, setPrompt] = useState('');
@@ -99,7 +93,8 @@ export default function SmartDocumentGeneratorModal({
     schoolName,
     directorate,
     commune,
-    academicYear: academicYear || (typeof window !== 'undefined' ? localStorage.getItem('algeria_lab_academic_year') : null) || '2025 / 2026',
+    academicYear: academicYear || (typeof window !== 'undefined' ? localStorage.getItem('algeria_lab_academic_year') : null) || '2026 / 2027',
+    jobTitle,
     country: 'الجمهورية الجزائرية الديمقراطية الشعبية',
     ministry: 'وزارة التربية الوطنية'
   };
@@ -196,11 +191,11 @@ export default function SmartDocumentGeneratorModal({
     setTimeout(() => setCopiedMarkdown(false), 3000);
   };
 
-  // Download Word (.doc)
+  // Download Word (.docx)
   const handleDownloadWord = () => {
     if (!doc) return;
     downloadSmartDocWord(doc, schoolContext);
-    showNotification(`تم تنزيل ملف Word (.doc) بنجاح مطابق تماماً للـ PDF!`, 'success');
+    showNotification(`تم تنزيل ملف Word (.docx) بنجاح مطابق تماماً للـ PDF!`, 'success');
   };
 
   // Download PDF
@@ -865,10 +860,10 @@ export default function SmartDocumentGeneratorModal({
               type="button"
               onClick={handleDownloadWord}
               className="px-4 py-2.5 bg-blue-500/10 hover:bg-blue-500/20 text-blue-700 dark:text-blue-300 border border-blue-500/30 rounded-2xl font-bold text-xs flex items-center gap-1.5 transition-all shadow-xs"
-              title="تنزيل ملف Word (.doc) رسمي بنفس تفاصيل وهيئة الـ PDF"
+              title="تنزيل ملف Word (.docx) رسمي بنفس تفاصيل وهيئة الـ PDF"
             >
               <FileDown size={15} />
-              <span>تنزيل Word (.doc)</span>
+              <span>تنزيل Word (.docx)</span>
             </button>
 
             <button

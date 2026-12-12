@@ -2,17 +2,39 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { useSchool } from '../context/SchoolContext';
 import { db, getUserCollection, auth, checkIsAdmin } from '../firebase';
 import { collection, getDocs, addDoc, deleteDoc, doc, query, orderBy, serverTimestamp } from 'firebase/firestore';
-import { 
-  Scale, FileText, Search, Plus, Trash2, ExternalLink, 
-  Filter, FileArchive, X, BookOpen, UploadCloud, Calendar, 
-  FileSignature, Download, FileDown, Link2, CheckCircle2, AlertCircle, Eye,
-  Globe, Building2, ShieldCheck, Lock, Share2, Crown, Files, Sparkles
+import {
+  Scale,
+  FileText,
+  Search,
+  Plus,
+  Trash2,
+  ExternalLink,
+  Filter,
+  FileArchive,
+  X,
+  BookOpen,
+  UploadCloud,
+  Calendar,
+  FileSignature,
+  Download,
+  FileDown,
+  Link2,
+  CheckCircle2,
+  AlertCircle,
+  Eye,
+  Globe,
+  Building2,
+  ShieldCheck,
+  Crown,
+  Files
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { usePdfPreview } from '../context/PdfPreviewContext';
 import { PDFService } from '../services/pdfService';
 import { saveFileWithResilientFallback, openOrDownloadFile, deleteStoredFile } from '../lib/fileStorage';
 import BatchLegislationUploadModal from '../components/BatchLegislationUploadModal';
+import { useFeedback } from '../context/FeedbackContext';
+import { resolveActiveLabRank } from '../lib/utils';
 
 export interface LegislationDoc {
   id: string;
@@ -41,8 +63,9 @@ const CATEGORIES = [
 ];
 
 export default function SchoolLegislation() {
-  const { schoolId } = useSchool();
+  const { schoolId, jobTitle } = useSchool();
   const { openPdfPreview } = usePdfPreview();
+  const { notify, confirm } = useFeedback();
   const [documents, setDocuments] = useState<LegislationDoc[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
@@ -102,7 +125,7 @@ export default function SchoolLegislation() {
   const fetchDocuments = async () => {
     setLoading(true);
     try {
-      let combinedDocs: LegislationDoc[] = [];
+      const combinedDocs: LegislationDoc[] = [];
 
       // 1. Fetch Public Official Legislation (Visible to all schools/users)
       try {
@@ -150,7 +173,7 @@ export default function SchoolLegislation() {
             combinedDocs.push(legDoc as LegislationDoc);
           }
         }
-      } catch (legacyErr) {
+      } catch {
         // Non-blocking
       }
 
@@ -180,7 +203,7 @@ export default function SchoolLegislation() {
   const handleAddDocument = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newDoc.title || !newDoc.category) {
-      alert("الرجاء ملء الحقول الإلزامية");
+      notify("الرجاء ملء الحقول الإلزامية", 'warning');
       return;
     }
 
@@ -232,7 +255,7 @@ export default function SchoolLegislation() {
           fileName,
           storageType: storageType || null,
           isPublic: false,
-          publishedBy: auth.currentUser?.email || 'مسؤول المخبر',
+          publishedBy: auth.currentUser?.email || resolveActiveLabRank(jobTitle),
           createdAt: serverTimestamp()
         });
       }
@@ -253,7 +276,7 @@ export default function SchoolLegislation() {
       fetchDocuments();
     } catch (error: any) {
       console.error("Error adding document:", error);
-      alert(error.message || "حدث خطأ أثناء حفظ الوثيقة.");
+      notify(error.message || "حدث خطأ أثناء حفظ الوثيقة.", 'error');
     } finally {
       setIsUploading(false);
     }
@@ -261,11 +284,17 @@ export default function SchoolLegislation() {
 
   const handleDelete = async (docItem: LegislationDoc) => {
     if (docItem.isPublic && !isAdmin) {
-      alert("النصوص الرسمية العامة محمية ويمكن إدارتها فقط بواسطة مدير النظام (Admin).");
+      notify("النصوص الرسمية العامة محمية ويمكن إدارتها فقط بواسطة مدير النظام (Admin).", 'warning');
       return;
     }
 
-    if (!confirm(`هل أنت متأكد من حذف ${docItem.isPublic ? 'هذا النص الرسمي العام' : 'هذه الوثيقة التشريعية'}؟ لا يمكن التراجع عن هذه العملية.`)) return;
+    const confirmed = await confirm({
+      title: 'حذف الوثيقة التشريعية',
+      message: `هل أنت متأكد من حذف ${docItem.isPublic ? 'هذا النص الرسمي العام' : 'هذه الوثيقة التشريعية'}؟ لا يمكن التراجع عن هذه العملية.`,
+      confirmLabel: 'تأكيد الحذف',
+      tone: 'danger'
+    });
+    if (!confirmed) return;
     
     try {
       if (docItem.isPublic || docItem.sourceCollection === 'public') {
@@ -287,7 +316,7 @@ export default function SchoolLegislation() {
       showNotification('تم حذف الوثيقة التشريعية بنجاح.', 'info');
     } catch (error) {
       console.error("Error deleting document:", error);
-      alert("حدث خطأ أثناء الحذف.");
+      notify("حدث خطأ أثناء الحذف.", 'error');
     }
   };
 
@@ -314,7 +343,7 @@ export default function SchoolLegislation() {
       category: getCategoryLabel(docItem.category),
       date: docItem.date,
       description: docItem.description,
-      fileName: docItem.fileName || `${docItem.title}.doc`,
+      fileName: docItem.fileName || `${docItem.title}.docx`,
       isPublic: docItem.isPublic
     });
   };
@@ -330,12 +359,6 @@ export default function SchoolLegislation() {
       category: getCategoryLabel(newDoc.category),
       description: newDoc.description
     });
-  };
-
-  const handleOpenFile = async (docItem: LegislationDoc) => {
-    if (!docItem.fileUrl) return;
-    // Prefer in-app PDF review modal for PDFs or images
-    handlePreviewDoc(docItem);
   };
 
   // Filter Documents
@@ -544,7 +567,7 @@ export default function SchoolLegislation() {
                   <button 
                     onClick={() => handleDownloadWord(docItem)}
                     className="px-2.5 py-1.5 bg-blue-500/10 hover:bg-blue-500 hover:text-white text-blue-700 dark:text-blue-300 rounded-xl font-bold text-xs transition-all flex items-center gap-1.5 shadow-xs" 
-                    title="تحميل بطاقة توثيق رسمية بصيغة Word (.doc)"
+                    title="تحميل بطاقة توثيق رسمية بصيغة Word (.docx)"
                   >
                     <FileDown size={15} />
                     <span>Word</span>

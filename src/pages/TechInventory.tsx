@@ -1,12 +1,11 @@
-import React, { useState, useEffect } from 'react';
-import { 
-  Monitor, 
-  Search, 
-  Bell, 
-  Settings, 
-  TrendingUp, 
-  Filter, 
-  History, 
+import { useState, useEffect, useMemo } from 'react';
+import { useRegisterPageAi } from '../context/PageAiContext';
+import { useRegisterPageActions } from '../context/PageActionsContext';
+import { usePrintSettings } from '../context/PrintSettingsContext';
+import {
+  Monitor,
+  Search,
+  Settings,
   Activity,
   ShieldCheck,
   RefreshCw,
@@ -16,22 +15,21 @@ import {
   AlertTriangle,
   CheckCircle2,
   Cpu,
-  Download,
-  FileDown
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from '../lib/utils';
 import { onSnapshot, query, where } from 'firebase/firestore';
-import { getUserCollection, handleFirestoreError, OperationType } from '../firebase';
+import { getUserCollection, auth } from '../firebase';
 import { useSchool } from '../context/SchoolContext';
 import { useNavigate } from 'react-router-dom';
 import { ROUTES } from '../config/routes';
 import { PDFService } from '../services/pdfService';
+import { EquipmentType, TECHNICAL_EQUIPMENT_TYPES } from '../types/equipment';
 
 interface Equipment {
   id: string;
   name: string;
-  type: 'glassware' | 'tech' | 'other';
+  type: EquipmentType;
   serialNumber: string;
   status: 'functional' | 'maintenance' | 'broken';
   totalQuantity: number;
@@ -86,7 +84,14 @@ export default function TechInventory({ isNested = false }: { isNested?: boolean
   const [filterType, setFilterType] = useState<'all' | 'sensitive'>('all');
 
   useEffect(() => {
-    const q = query(getUserCollection(schoolId, 'equipment'), where('type', '==', 'tech'));
+    if (!auth.currentUser || !schoolId || schoolId === 'school_001') {
+      setLoading(false);
+      return;
+    }
+    const q = query(
+      getUserCollection(schoolId, 'equipment'),
+      where('type', 'in', [...TECHNICAL_EQUIPMENT_TYPES])
+    );
     const unsubscribe = onSnapshot(q, (snapshot) => {
       const items = snapshot.docs.map(doc => {
         const data = doc.data();
@@ -103,11 +108,11 @@ export default function TechInventory({ isNested = false }: { isNested?: boolean
       setDevices(items);
       setLoading(false);
     }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'equipment');
+      console.warn('TechInventory: equipment listener error', error);
       setLoading(false);
     });
     return () => unsubscribe();
-  }, []);
+  }, [schoolId]);
 
   const filteredDevices = devices.filter(d => {
     const matchesSearch = d.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
@@ -187,7 +192,7 @@ export default function TechInventory({ isNested = false }: { isNested?: boolean
       title,
       headers,
       rows,
-      `tech_inventory_${new Date().toISOString().split('T')[0]}.doc`,
+      `tech_inventory_${new Date().toISOString().split('T')[0]}.docx`,
       extraOptions
     );
   };
@@ -202,6 +207,56 @@ export default function TechInventory({ isNested = false }: { isNested?: boolean
       extraOptions
     );
   };
+
+  useRegisterPageAi({
+    pageId: 'tech-inventory',
+    titleAr: 'جرد الأجهزة الحساسة والتكنولوجية',
+    supportsCamera: true,
+    snapshotSummary: useMemo(
+      () => ({
+        totalDevices: devices.length,
+        functional: devices.filter((d) => d.status === 'functional').length,
+        maintenance: devices.filter((d) => d.status === 'maintenance').length,
+        broken: devices.filter((d) => d.status === 'broken').length,
+        sensitiveCount: devices.filter((d) => d.isSensitive).length,
+        sampleDevices: filteredDevices.slice(0, 10).map((d) => ({
+          name: d.smartNameAr || d.name,
+          serial: d.serialNumber,
+          status: d.status,
+          nextCalibration: d.nextCalibration,
+          location: d.location,
+        })),
+      }),
+      [devices, filteredDevices]
+    ),
+    onApplyImageInspection: (inspection, editedFields) => {
+      const term = (editedFields.nameAr || inspection.detectedNameAr || '').trim();
+      if (term) setSearchTerm(term);
+    },
+  });
+
+  const { openPrintPreview } = usePrintSettings();
+
+  useRegisterPageActions({
+    pageId: 'tech-inventory',
+    title: 'جرد الأجهزة الحساسة والتكنولوجية',
+    subtitle: 'سجل الأجهزة والمعدات الرقمية والتقنية ومعايرتها',
+    priority: isNested ? 2 : 1,
+    onPrintPreview: () => {
+      const { title, headers, rows, extraOptions } = getTechReportData();
+      openPrintPreview({
+        title,
+        subtitle: extraOptions.subtitle,
+        type: 'table',
+        suggestedOrientation: 'landscape',
+        headers,
+        rows,
+        summaryCards: extraOptions.summaryCards,
+      });
+    },
+    onExportWord: handleExportWord,
+    onExportPdf: handleExportPdf,
+  });
 
   return (
     <div className={cn("space-y-12 max-w-7xl mx-auto pb-24 rtl font-sans", !isNested && "px-6")} dir="rtl">
@@ -248,24 +303,6 @@ export default function TechInventory({ isNested = false }: { isNested?: boolean
                 onChange={(e) => setSearchTerm(e.target.value)}
               />
               <Search className="absolute right-4 top-1/2 -translate-y-1/2 text-outline" size={20} />
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                onClick={handleExportWord}
-                className="bg-blue-500/10 text-blue-700 dark:text-blue-300 border border-blue-500/30 px-5 py-3 rounded-full font-bold flex items-center gap-2 hover:bg-blue-500 hover:text-white transition-all shadow-md active:scale-95 text-xs"
-                title="تصدير كملف Word (.doc) رسمي بنفس تفاصيل الـ PDF"
-              >
-                <FileDown size={16} />
-                Word
-              </button>
-              <button
-                onClick={handleExportPdf}
-                className="bg-surface text-primary border border-primary/20 px-5 py-3 rounded-full font-bold flex items-center gap-2 hover:bg-primary hover:text-white transition-all shadow-md active:scale-95 text-xs"
-                title="تصدير كملف PDF رسمي"
-              >
-                <Download size={16} />
-                PDF
-              </button>
             </div>
             <button 
               onClick={() => navigate(ROUTES.EQUIPMENT)}

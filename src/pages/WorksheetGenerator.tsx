@@ -1,8 +1,8 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ArrowLeft, FileSpreadsheet, Download, FileDown, Settings, RefreshCw, Printer } from 'lucide-react';
 import { useSchool } from '../context/SchoolContext';
-import { formatSchoolWithCommune } from '../lib/utils';
+import { formatSchoolWithCommune, resolveActiveLabRank } from '../lib/utils';
 import { PDFService } from '../services/pdfService';
 import { usePrintSettings } from '../context/PrintSettingsContext';
 
@@ -22,7 +22,7 @@ const MEDIUM_EQUATIONS = [
 
 export default function WorksheetGenerator() {
   const navigate = useNavigate();
-  const { schoolName, commune } = useSchool();
+  const { schoolName, commune, jobTitle } = useSchool();
   const { openPrintPreview } = usePrintSettings();
   const [difficulty, setDifficulty] = useState('easy');
   const [count, setCount] = useState(5);
@@ -58,7 +58,7 @@ export default function WorksheetGenerator() {
       },
       headers: ['رقم', 'المتفاعلات (Réactifs)', 'اتجاه التفاعل', 'النواتج (Produits)', 'المعادلة بعد الموازنة'],
       rows,
-      fileName: `chemical_worksheet_${difficulty}_${new Date().toISOString().split('T')[0]}.doc`,
+      fileName: `chemical_worksheet_${difficulty}_${new Date().toISOString().split('T')[0]}.docx`,
       summaryCards: [
         { label: 'عدد المعادلات', value: worksheet.length },
         { label: 'درجة الصعوبة', value: difficulty === 'easy' ? 'مبتدئ' : 'متوسط' }
@@ -66,7 +66,7 @@ export default function WorksheetGenerator() {
       notes: 'التعليمة للتلميذ: وازن المعادلات الكيميائية أعلاه مع تحديد المعاملات الستوكيومترية المناسبة بدقة.',
       showSignatures: true,
       labManagerTitle: 'أستاذ المادة',
-      principalTitle: 'المسؤول عن المخبر'
+      principalTitle: resolveActiveLabRank(jobTitle)
     });
   };
 
@@ -101,7 +101,7 @@ export default function WorksheetGenerator() {
       notes: 'التعليمة للتلميذ: وازن المعادلات الكيميائية أعلاه مع تحديد المعاملات الستوكيومترية المناسبة بدقة.',
       showSignatures: true,
       labManagerTitle: 'أستاذ المادة',
-      principalTitle: 'المسؤول عن المخبر',
+      principalTitle: resolveActiveLabRank(jobTitle),
       save: true
     });
   };
@@ -176,10 +176,10 @@ export default function WorksheetGenerator() {
                 onClick={handleDownloadWord}
                 disabled={worksheet.length === 0}
                 className="w-full py-3.5 bg-blue-500/10 hover:bg-blue-500 hover:text-white text-blue-700 dark:text-blue-300 border border-blue-500/30 rounded-2xl font-bold flex items-center justify-center gap-2 transition-all disabled:opacity-50"
-                title="تنزيل ورقة العمل كملف Word (.doc) رسمي بنفس تفاصيل وهيئة الـ PDF"
+                title="تنزيل ورقة العمل كملف Word (.docx) رسمي بنفس تفاصيل وهيئة الـ PDF"
               >
                 <FileDown size={20} />
-                تحميل ملف Word (.doc)
+                تحميل ملف Word (.docx)
               </button>
 
               <button 

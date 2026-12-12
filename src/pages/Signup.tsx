@@ -1,38 +1,37 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { 
   createUserWithEmailAndPassword, 
-  signInAnonymously,
   updateProfile 
 } from 'firebase/auth';
 import { doc, setDoc, serverTimestamp } from 'firebase/firestore';
-import { auth, db } from '../firebase';
-import { 
-  Building2, 
-  FileCheck, 
-  GraduationCap, 
-  Package, 
-  Wallet, 
-  Lock as LockIcon, 
-  User, 
-  Mail, 
-  Phone, 
-  School, 
-  MapPin, 
-  IdCard, 
-  CheckCircle2, 
-  AlertCircle, 
-  Eye, 
-  EyeOff, 
-  ArrowLeft, 
-  Sparkles,
+import { auth, db, ensureFraudDefenseInitialized } from '../firebase';
+import { normalizeTeacherCode } from '../lib/api/teachers';
+import { getFraudDefenseAuthErrorMessage, isFraudDefenseAuthError } from '../utils/fraudDefense';
+import { validatePhoneNumber } from '../utils/authIdentifier';
+import { checkIdentifierAvailability, syncUserLoginAliases } from '../services/authIdentifierService';
+import { beginAuthTransaction } from '../utils/authSessionBootstrap';
+import { syncServerSessionCookie } from '../utils/authPersistence';
+import {
+  Building2,
+  FileCheck,
+  GraduationCap,
+  Wallet,
+  Lock as LockIcon,
+  User,
+  Mail,
+  Phone,
+  School,
+  IdCard,
+  CheckCircle2,
+  AlertCircle,
+  Eye,
+  EyeOff,
+  ArrowLeft,
   ShieldCheck,
-  BookOpen,
   FlaskConical,
   Loader2,
   Briefcase,
-  Compass,
-  Utensils,
   Search,
   Award,
   AlertTriangle,
@@ -40,10 +39,10 @@ import {
 } from 'lucide-react';
 import { getWilayasList, getWilayaDetail } from '../services/schoolDirectoryService';
 import logo from '/ministry-logo.png';
-import { cn } from '../lib/utils';
-import { useTheme } from '../context/ThemeContext';
+import { cn, resolveActiveLabRank } from '../lib/utils';
 import { useSystemConfig } from '../context/SystemConfigContext';
 import { useUserRole, UserRole, UserProfileData, ROLE_CONFIGS } from '../context/UserRoleContext';
+import { useSchool } from '../context/SchoolContext';
 import { ROUTES } from '../config/routes';
 import { Helmet } from 'react-helmet-async';
 import { Teacher } from '../types/teachers';
@@ -65,9 +64,17 @@ import {
 
 export default function Signup() {
   const navigate = useNavigate();
-  const { setRole } = useUserRole();
-  const { isDarkMode } = useTheme();
+  const { setRole, syncUserRoleFromAuth } = useUserRole();
+  const { refreshSchoolData } = useSchool();
   const { config: systemConfig } = useSystemConfig();
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   // Selected Decree 25-54 Category - starts null, user chooses
   const [selectedCategoryTitle, setSelectedCategoryTitle] = useState<PersonnelCategoryType | null>(null);
@@ -143,11 +150,6 @@ export default function Signup() {
   // Current commune data
   const currentCommune = currentDirData?.communes?.[selectedCommune]
     || (currentDirData?.communes && Object.values(currentDirData.communes).find((c: any) => c.name === selectedCommune));
-
-  // Cycles list derived from current commune
-  const cyclesList = currentCommune?.cycles
-    ? Object.keys(currentCommune.cycles)
-    : ['ابتدائي', 'متوسط', 'ثانوي'];
 
   // Schools list derived from current commune and cycle
   const schoolsList: any[] = (currentCommune?.cycles && selectedCycle && currentCommune.cycles[selectedCycle])
@@ -289,30 +291,67 @@ export default function Signup() {
       return;
     }
 
+    const phoneValidation = validatePhoneNumber(phone);
+    if (!phoneValidation.valid) {
+      setError(phoneValidation.error || 'يرجى إدخال رقم هاتف صحيح.');
+      return;
+    }
+    const normalizedPhone = phoneValidation.e164;
+
     setLoading(true);
+    const releaseTx = beginAuthTransaction();
+    let targetPathToNavigate: string | null = null;
 
     try {
+      if (normalizedPhone) {
+        const phoneCheck = await checkIdentifierAvailability({ phone: normalizedPhone });
+        if (!phoneCheck.ok && phoneCheck.phoneError) {
+          setError(phoneCheck.phoneError);
+          setLoading(false);
+          return;
+        }
+      }
+
       let uid = `user_${Date.now()}`;
       let firebaseUser: any = null;
 
       try {
+        await ensureFraudDefenseInitialized();
         const userCred = await createUserWithEmailAndPassword(auth, email.trim(), password);
         firebaseUser = userCred.user;
         uid = firebaseUser.uid;
         await updateProfile(firebaseUser, { displayName: fullName.trim() });
+        await syncServerSessionCookie(firebaseUser);
       } catch (authErr: any) {
-        if (authErr.code === 'auth/email-already-in-use') {
+        const code = authErr?.code || '';
+        const fraudMsg = getFraudDefenseAuthErrorMessage(
+          authErr,
+          typeof window !== 'undefined' ? window.location.hostname : undefined
+        );
+        if (fraudMsg || isFraudDefenseAuthError(authErr)) {
+          setError(fraudMsg || 'تعذر التحقق الأمني أثناء إنشاء الحساب. يرجى المحاولة مجدداً.');
+          setLoading(false);
+          return;
+        }
+        if (code === 'auth/email-already-in-use') {
           setError('هذا البريد الإلكتروني مسجل بالفعل. يرجى تسجيل الدخول أو استخدام بريد آخر.');
           setLoading(false);
           return;
         }
-        console.warn('Firebase createUser failed, falling back to instant activation session:', authErr);
-        try {
-          if (!auth.currentUser) {
-            const anonCred = await signInAnonymously(auth);
-            uid = anonCred.user.uid;
-          }
-        } catch {}
+        if (code === 'auth/weak-password') {
+          setError('كلمة المرور ضعيفة جداً. يجب أن تتكون من 6 أحرف أو أرقام على الأقل.');
+          setLoading(false);
+          return;
+        }
+        if (code === 'auth/invalid-email') {
+          setError('صيغة البريد الإلكتروني غير صالحة.');
+          setLoading(false);
+          return;
+        }
+        console.warn('Firebase createUser failed:', authErr);
+        setError('تعذر إنشاء الحساب في خدمة المصادقة. يرجى التحقق من البيانات أو المحاولة عبر Google.');
+        setLoading(false);
+        return;
       }
 
       // Institutional School Linking with Cascading Hierarchy
@@ -339,11 +378,11 @@ export default function Signup() {
           commune: communeName,
           directorate: dirName,
           educationLevel: eduLevel,
-          academicYear: '2025/2026',
+          academicYear: '2026/2027',
           directorUid: uid,
           directorName: fullName.trim(),
           directorEmail: email.trim(),
-          phone: phone.trim()
+          phone: normalizedPhone
         });
         assignedSchoolId = regSchool.id;
       } else {
@@ -366,7 +405,8 @@ export default function Signup() {
         commune: communeName,
         directorate: dirName,
         educationLevel: eduLevel,
-        phone: phone.trim(),
+        phone: normalizedPhone,
+        ...(normalizedPhone ? { normalizedPhone } : {}),
         ...(selectedRole === 'teacher'
           ? {
               subject: teacherSubject || 'العلوم الفيزيائية والتكنولوجيا',
@@ -394,9 +434,27 @@ export default function Signup() {
         }).filter(([, value]) => value !== undefined)
       );
 
-      // 1. Save profile to Firestore users collection with assignedSchoolId and Statutory Decree Data
+      // 1. Save profile to Firestore users collection, settings phone mirror, and login_aliases
       try {
         await setDoc(doc(db, 'users', uid), sanitizedFirestorePayload, { merge: true });
+        if (normalizedPhone) {
+          await setDoc(
+            doc(db, 'settings', uid),
+            {
+              phone: normalizedPhone,
+              normalizedPhone,
+              updatedAt: new Date().toISOString(),
+            },
+            { merge: true }
+          );
+          if (firebaseUser) {
+            await syncUserLoginAliases({
+              uid,
+              email: email.trim(),
+              newPhone: normalizedPhone,
+            });
+          }
+        }
       } catch (fsErr) {
         console.warn('Firestore write warning:', fsErr);
       }
@@ -408,7 +466,7 @@ export default function Signup() {
           id: uid,
           name: fullName.trim(),
           email: email.trim(),
-          phone: phone.trim(),
+          phone: normalizedPhone,
           subject: teacherSubject || 'العلوم الفيزيائية والتكنولوجيا',
           levels: teacherLevels || [],
           grade: finalGradeName,
@@ -429,6 +487,30 @@ export default function Signup() {
             institution: finalSchoolName,
             createdAt: serverTimestamp()
           }, { merge: true });
+
+          const normalizedCode = normalizeTeacherCode(nationalId.trim() || uid);
+          if (normalizedCode && normalizedCode.length >= 2) {
+            const trimmedEmail = email.trim();
+            const [localPart, domainPart] = trimmedEmail.split('@');
+            const emailHint = localPart && domainPart
+              ? `${localPart.slice(0, 2)}***@${domainPart}`
+              : '';
+            await setDoc(doc(db, 'teacher_claims', normalizedCode), {
+              code: normalizedCode,
+              functionalCode: nationalId.trim() || normalizedCode,
+              schoolId: assignedSchoolId,
+              teacherId: uid,
+              name: fullName.trim(),
+              subject: teacherSubject || 'العلوم الفيزيائية والتكنولوجيا',
+              rank: finalGradeName,
+              levels: teacherLevels || [],
+              institution: finalSchoolName,
+              claimed: true,
+              claimedUid: uid,
+              claimedEmailHint: emailHint,
+              updatedAt: serverTimestamp()
+            }, { merge: true });
+          }
         } catch (tErr) {
           console.warn('Notice saving teacher record:', tErr);
         }
@@ -447,22 +529,30 @@ export default function Signup() {
         window.dispatchEvent(new Event('school_changed'));
       }
 
-      // 4. Update UserRoleContext and localStorage for Instant Activation
+      // 4. Update UserRoleContext + SchoolContext cleanly while still in transaction
       setRole(selectedRole, teacherObject, userProfile);
+      await syncUserRoleFromAuth(uid, email.trim());
+      await refreshSchoolData();
 
-      setSuccessMessage(`تم ربط وتفعيل حسابك (${finalGradeName}) بقاعدة بيانات مؤسسة ${finalSchoolName} بنجاح! جاري التوجيه...`);
+      if (isMountedRef.current) {
+        setSuccessMessage(`تم ربط وتفعيل حسابك (${finalGradeName}) بقاعدة بيانات مؤسسة ${finalSchoolName} بنجاح! جاري التوجيه...`);
+      }
 
-      // 5. Redirect immediately to the role's default portal
-      setTimeout(() => {
-        const targetPath = ROLE_CONFIGS[selectedRole].defaultPath || ROUTES.HOME;
-        navigate(targetPath, { replace: true });
-      }, 1200);
+      targetPathToNavigate = ROLE_CONFIGS[selectedRole].defaultPath || ROUTES.HOME;
 
     } catch (err: any) {
       console.error('Signup error:', err);
-      setError(err.message || 'حدث خطأ أثناء إنشاء الحساب. يرجى المحاولة مرة أخرى.');
+      if (isMountedRef.current) {
+        setError(err.message || 'حدث خطأ أثناء إنشاء الحساب. يرجى المحاولة مرة أخرى.');
+      }
     } finally {
-      setLoading(false);
+      releaseTx();
+      if (isMountedRef.current) {
+        setLoading(false);
+        if (targetPathToNavigate) {
+          navigate(targetPathToNavigate, { replace: true });
+        }
+      }
     }
   };
 
@@ -496,7 +586,7 @@ export default function Signup() {
   return (
     <div className="min-h-screen bg-surface flex flex-col justify-center py-10 px-4 sm:px-6 lg:px-8 font-sans" dir="rtl">
       <Helmet>
-        <title>إنشاء حساب جديد طبقاً للمرسوم 25-54 | الأرضية الرقمية للمخابر المدرسية</title>
+        <title>إنشاء حساب جديد في الأرضية الرقمية للمخابر المدرسية</title>
       </Helmet>
 
       {/* Top Brand Header */}
@@ -509,7 +599,7 @@ export default function Signup() {
         <div className="flex items-center justify-center gap-2 mb-2">
           <span className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full text-xs font-black bg-emerald-100 text-emerald-900 border border-emerald-300 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-800 shadow-xs">
             <Award size={14} className="text-emerald-600 dark:text-emerald-400" />
-            طبقاً للمرسوم التنفيذي رقم 25-54 المتضمن القانون الأساسي لأسلاك التربية الوطنية
+            البوابة الرقمية لموظفي قطاع التربية الوطنية
           </span>
         </div>
 
@@ -549,7 +639,7 @@ export default function Signup() {
                 <div>
                   <label className="text-sm font-black text-primary uppercase tracking-wider flex items-center gap-2">
                     <ShieldCheck size={18} className="text-secondary" />
-                    <span>1. الشعب والأسلاك والرتب الرسمية (المرسوم التنفيذي 25-54)</span>
+                    <span>1. الشعب والأسلاك والرتب الرسمية </span>
                     <span className="text-error">*</span>
                   </label>
                   <p className="text-[11px] text-on-surface/65 font-medium mt-0.5">
@@ -766,7 +856,7 @@ export default function Signup() {
               ) : (
                 <div className="p-3.5 bg-primary/5 rounded-2xl border border-primary/20 flex items-center gap-3 text-xs text-primary font-bold">
                   <ShieldCheck size={20} className="shrink-0 text-secondary" />
-                  <span>يرجى النقر واختيار رتبتك الرسمية أعلاه لتحديد فضاء العمل الخاص بك تلقائياً (فضاء المدير، فضاء الناظر، فضاء الأستاذ، فضاء مسؤول المخبر، فضاء المقتصد).</span>
+                  <span>يرجى النقر واختيار رتبتك الرسمية أعلاه لتحديد فضاء العمل الخاص بك تلقائياً (فضاء المدير، فضاء الناظر، فضاء الأستاذ، فضاء {resolveActiveLabRank()}، فضاء المقتصد).</span>
                 </div>
               )}
             </div>
@@ -1005,7 +1095,7 @@ export default function Signup() {
                         <input
                           type="text"
                           required
-                          placeholder="اكتب اسم المؤسسة التعليمية كاملاً (مثال: متوسطة قطاف الطاهر)..."
+                          placeholder="اكتب اسم المؤسسة التعليمية كاملاً..."
                           value={customSchoolName}
                           onChange={(e) => setCustomSchoolName(e.target.value)}
                           className="w-full px-3.5 py-2.5 rounded-xl border border-outline/15 bg-surface text-xs font-medium focus:border-primary focus:ring-1 focus:ring-primary outline-none transition-all"
